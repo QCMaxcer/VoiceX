@@ -95,10 +95,13 @@
 | input.replyActionNotify | 下拉选项 | 弹通知 | Show notification |
 | input.replyActionRead | 下拉选项 | 朗读 | Read aloud |
 | tts.replyReadTail（Rust 侧，拼在概要末尾朗读） | 朗读内容 | 完整内容去 Orca 看。 | Full reply is in Orca. |
+| tts.replyPathWord（Rust 侧，替换路径） | 朗读内容 | 这个路径 | this path |
+| tts.replyLinkWord（Rust 侧，替换链接） | 朗读内容 | 这个链接 | this link |
 
 （其余通知文案沿用 `ai_dispatch/notification.rs` 现有文案。`input.aiDispatchReplyNotify` 删除，`check-i18n` 双向对齐。）
 
 ## 修订记录
 
+- 修订 3（候选版实测：短回复念了路径、设置中文显示问号）：回复朗读加 fork 自有的整理补充要求（路径、网址、命令、代码、哈希和 ID 不逐字念）和本地确定性兼底替换（路径换成「这个路径」、链接换成「这个链接」），含路径的文本不走 direct() 直读；文案表加 tts.replyPathWord、tts.replyLinkWord；修复中文文案乱码，并加防回归检查。
 - 修订 2（复审 PASS 后采纳三条建议，写进阶段 1 提示词）：录音占用从热键按下即生效、不只依赖 DictationTakesOver，派发回执交叠按轮次管理；启动迁移写失败不阻止启动，并在设置页提示；实测每步换不同口令。
 - 修订 1（第 1 轮预审 NEEDS_CHANGES 裁决）：本轮边界加 `state == done` 与末条截断不回捞、CLI 与本地截窗统一 100，原消息出窗后手打同文列为接受的残余风险；定义占用（含录音接管与派发回执窗口）、忙转闲稳定 1 秒、队首保留、按到达独立过期；回复专用严格处理（不受整理开关影响、强制内置简短档、成稿不二次处理、先占可取消会话再整理），按会话区分五种结束原因，macOS `say` 列支持边界；历史只记用量；实测去掉连发排队验证、改由可控时序测试判定，补测前检查和长样本核对；配置迁移细则、联动文件、通知文案位置、换装备份含 `ai-dispatch.json`。

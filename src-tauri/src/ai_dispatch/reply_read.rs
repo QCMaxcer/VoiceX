@@ -106,6 +106,15 @@ fn mask_references(text: &str, chinese: bool) -> Cow<'_, str> {
         let bare = token.trim_end_matches(['.', ',', ';', ':', '!', '?']);
         if matched.name("relative").is_some() {
             let path = bare.trim_end_matches('/');
+            // Dates and ratios have only numeric segments, unlike file paths.
+            let digits =
+                |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+            if bare.split('/').all(|part| match part.split_once('.') {
+                Some((integer, fraction)) => digits(integer) && digits(fraction),
+                None => digits(part),
+            }) {
+                return token.to_owned();
+            }
             if let Some((first, last)) = path.split_once('/') {
                 let has_extension = |name: &str| {
                     name.rsplit_once('.').is_some_and(|(stem, ext)| {
@@ -881,6 +890,10 @@ mod tests {
                 "查看 docs/guide.md 和 src/tts/mod。",
                 "查看 这个路径 和 这个路径。",
             ),
+            (
+                "截止日期是 2026/12/17。查看 docs/guide.md 和 src/tts/mod。",
+                "截止日期是 2026/12/17。查看 这个路径 和 这个路径。",
+            ),
         ] {
             let staged = prepare_with_models(
                 input,
@@ -902,13 +915,19 @@ mod tests {
             |_, _, _, _| panic!("long reply must not invoke cleanup"),
             |settings, _, _, _| {
                 assert_eq!(settings.tts_summary_detail, Detail::Brief);
-                Ok((r"请打开 C:\Fixture\settings.ini。".into(), 2))
+                Ok((
+                    r"截止日期是 2026/12/17，比例是 3.5/5，评分是 3.5/4/5。请打开 C:\Fixture\settings.ini，查看 docs/guide.md 和 src/tts/mod。".into(),
+                    2,
+                ))
             },
         )
         .unwrap();
         assert_eq!(
             (staged.0.as_str(), staged.1),
-            ("请打开 这个路径。\n完整内容去 Orca 看。", 2)
+            (
+                "截止日期是 2026/12/17，比例是 3.5/5，评分是 3.5/4/5。请打开 这个路径，查看 这个路径 和 这个路径。\n完整内容去 Orca 看。",
+                2,
+            )
         );
     }
 

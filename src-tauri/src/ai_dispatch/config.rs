@@ -6,7 +6,7 @@ use std::{
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum TapTrigger {
+pub enum TapTrigger {
     #[default]
     Off,
     DoubleTap,
@@ -25,14 +25,14 @@ impl TapTrigger {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct BotTarget {
+pub struct BotTarget {
     pub uuid: uuid::Uuid,
     pub name: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct DispatchConfig {
+pub struct DispatchConfig {
     pub ai_dispatch_trigger: TapTrigger,
     pub translation_trigger: TapTrigger,
     pub target: Option<BotTarget>,
@@ -125,7 +125,6 @@ impl ConfigFile {
         Ok(config)
     }
 
-    #[allow(dead_code)] // Used by phase 2; no settings commands in phase 1.
     pub(crate) fn write(&self, config: &DispatchConfig) -> io::Result<()> {
         self.stage(config)?
             .persist(&self.path)

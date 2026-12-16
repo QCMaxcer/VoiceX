@@ -2,9 +2,16 @@
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { NButton, NSelect, NInputNumber, NCheckbox, NSwitch, NTooltip } from 'naive-ui'
+import { NButton, NSelect, NInputNumber, NCheckbox, NSwitch, NTooltip, useMessage } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { useSetting, useSettingsStore, type AppSettings } from '../stores/settings'
+import {
+  buildGestureLegend,
+  buildTriggerOptions,
+  isMultiTapActive,
+  useAiDispatchStore,
+  type TapTrigger
+} from '../stores/aiDispatch'
 import { usePostEditStore } from '../stores/postEdit'
 import { formatDictationHotkey } from '../utils/hotkey'
 import type { OutputMuteStatus } from '../utils/outputMute'
@@ -13,6 +20,7 @@ import SettingsSection from '../components/settings/SettingsSection.vue'
 import SettingRow from '../components/settings/SettingRow.vue'
 import HelpTip from '../components/settings/HelpTip.vue'
 import HotkeyField from '../components/settings/HotkeyField.vue'
+import AiDispatchSettings from '../components/settings/AiDispatchSettings.vue'
 import AppIcon from '../components/AppIcon.vue'
 import { useAppIconStore } from '../stores/appIcons'
 import {
@@ -44,8 +52,10 @@ interface InjectionAppRow extends RecentTargetApp {
 }
 
 const settingsStore = useSettingsStore()
+const aiDispatchStore = useAiDispatchStore()
 const postEditStore = usePostEditStore()
 const appIconStore = useAppIconStore()
+const message = useMessage()
 const { t } = useI18n()
 const recentTargetApps = ref<RecentTargetApp[]>([])
 const postEditTest = ref<PostEditTestSnapshot | null>(null)
@@ -84,8 +94,6 @@ const injectionOptions = computed(() => [
   { label: t('input.typing'), value: 'typing' }
 ])
 
-const translationTriggerMode = useSetting('translationTriggerMode')
-
 const doubleTapWindowMs = computed({
   get: () => settingsStore.settings.doubleTapWindowMs,
   set: (v: number | null) => {
@@ -96,24 +104,26 @@ const doubleTapWindowMs = computed({
 
 const translationEnabled = useSetting('translationEnabled')
 
-// Mirrors can_open_double_tap_window in src-tauri/src/state.rs: the double tap
-// only does something when translation is on and bound to it.
-const doubleTapActive = computed(() =>
-  translationEnabled.value && translationTriggerMode.value === 'double_tap'
+// Mirrors multi-tap trigger availability in src-tauri/src/state.rs.
+const multiTapActive = computed(() =>
+  isMultiTapActive(aiDispatchStore.config, translationEnabled.value)
 )
 
-const gestureLegend = computed(() => [
-  { gesture: t('input.gestureTap'), action: t('input.actionHandsFree') },
-  { gesture: t('input.gestureHold'), action: t('input.actionPushToTalk') },
-  ...(doubleTapActive.value
-    ? [{ gesture: t('input.gestureDoubleTap'), action: t('input.actionTranslate') }]
-    : [])
-])
+const gestureLegend = computed(() =>
+  buildGestureLegend(aiDispatchStore.config, translationEnabled.value, t)
+)
 
-const translationTriggerOptions = computed(() => [
-  { label: t('input.translationTriggerDoubleTap'), value: 'double_tap' },
-  { label: t('input.translationTriggerOff'), value: 'off' }
-])
+const translationTriggerOptions = computed(() =>
+  buildTriggerOptions(aiDispatchStore.config.aiDispatchTrigger, 'input.usedByAiDispatch', t)
+)
+
+async function onTranslationTriggerChange(value: TapTrigger) {
+  try {
+    await aiDispatchStore.setTranslationTrigger(value)
+  } catch (error) {
+    message.error(t('postEdit.saveFailed', { reason: String(error) }))
+  }
+}
 
 const maxRecordingOptions = computed(() => [
   { label: t('asr.noLimit'), value: 0 },
@@ -520,6 +530,9 @@ function getAppUsageLabel(app: InjectionAppRow) {
 }
 
 onMounted(async () => {
+  void aiDispatchStore.load().catch((error) => {
+    console.error('Failed to load AI dispatch config:', error)
+  })
   // App.vue preloads this for the history tabs. Retry a failed load on entry.
   if (postEditStore.error) void postEditStore.load()
   if (showPostEditDiagnostics) {
@@ -593,17 +606,20 @@ onBeforeUnmount(() => {
           <span>{{ t('input.translationNeedsLlm') }}</span>
         </template>
         <NSelect
-          v-model:value="translationTriggerMode"
+          :value="aiDispatchStore.config.translationTrigger"
           :options="translationTriggerOptions"
           size="small"
           :disabled="!translationEnabled"
+          @update:value="onTranslationTriggerChange"
         />
       </SettingRow>
 
+      <AiDispatchSettings />
+
       <SettingRow
-        :label="t('input.doubleTapWindow')"
+        :label="t('input.tapWindow')"
         :help="t('input.doubleTapWindowNote')"
-        :disabled="!doubleTapActive"
+        :disabled="!multiTapActive"
       >
         <NInputNumber
           v-model:value="doubleTapWindowMs"
@@ -613,7 +629,7 @@ onBeforeUnmount(() => {
           :max="700"
           :step="10"
           :show-button="false"
-          :disabled="!doubleTapActive"
+          :disabled="!multiTapActive"
         >
           <template #suffix>ms</template>
         </NInputNumber>

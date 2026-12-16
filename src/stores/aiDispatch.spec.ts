@@ -556,3 +556,17 @@ export async function checkFailedMigrationLeavesSettingsUsableAndShowsSaveError(
     }
   )
 }
+
+export function checkChineseLocaleHasNoRepeatedQuestionMarks() {
+  function check(messages: object, prefix = '') {
+    for (const [key, value] of Object.entries(messages)) {
+      const path = prefix ? `${prefix}.${key}` : key
+      if (typeof value !== 'string') {
+        check(value, path)
+      } else if (/\?{2,}/u.test(value)) {
+        throw new Error(`zh-CN:${path}: repeated question marks in a message`)
+      }
+    }
+  }
+  check(zhCN)
+}

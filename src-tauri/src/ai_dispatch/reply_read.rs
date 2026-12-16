@@ -1,11 +1,14 @@
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
     },
     time::Duration,
 };
+
+use regex::{Captures, Regex};
 
 use tokio::{
     sync::{mpsc, oneshot},
@@ -31,6 +34,104 @@ const SHORT_LIMIT: usize = 400;
 const MAX_WAIT: Duration = Duration::from_secs(600);
 const IDLE_WAIT: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(50);
+
+// tts.replyPathWord and tts.replyLinkWord are spoken, not UI labels.
+const REFERENCE_WORDS_ZH: (&str, &str) = ("这个路径", "这个链接");
+const REFERENCE_WORDS_EN: (&str, &str) = ("this path", "this link");
+
+static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(`+)([^`\r\n]+)(`+)").unwrap());
+
+static QUOTED_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:"([^"\r\n]+)"|'([^'\r\n]+)'|“([^”\r\n]+)”|「([^」\r\n]+)」)"#).unwrap()
+});
+
+static SPOKEN_REFERENCES: LazyLock<Regex> = LazyLock::new(|| {
+    let component = r"[\p{L}\p{N}_.~+@%$-]+";
+    let ascii = r"[A-Za-z0-9_.~+@%$-]+";
+    // Prefer an ASCII last component when it starts in ASCII, so a Latin
+    // filename embedded in Chinese prose does not absorb the following words.
+    let last = format!(
+        r"(?:(?:{ascii})?[\p{{L}}&&[^[:ascii:]]]{component}?\.[A-Za-z0-9]+|{ascii}|[\p{{L}}&&[^[:ascii:]]](?:{component})?)"
+    );
+    let windows_dir = format!(r"{component}(?:\x20+{component})*");
+    // A final component containing spaces needs a clear file extension. Do not
+    // skip a dot and absorb words that follow an existing filename.
+    let stem = r"[\p{L}\p{N}_~+@%$-]+";
+    let windows_last = format!(r"(?:{stem}(?:\x20+{stem})+\.[A-Za-z0-9]+|{last})");
+    let url_char = r"[A-Za-z0-9_~:/?\x23@!$&*+,;=.%+-]";
+    Regex::new(&format!(
+        r"(?x)
+        (?P<link>(?i:https?://|file://)(?:\[[0-9A-Fa-f:.]+\]{url_char}*|{url_char}+))
+        | (?P<windows> (?:[A-Za-z]:\\(?:{windows_dir}\\)*(?:{windows_last})?)
+                      | (?:\\\\{component}\\(?:{windows_dir}\\)*{windows_last}\\?)
+                      | (?:[A-Za-z]:/(?:{windows_dir}/)*(?:{windows_last})?) )
+        | (?P<unix> (?: (?:~|\.\.?)?/{component} | {ascii} ) (?:/{component})* /{last}/? )"
+    ))
+    .expect("built-in reply reference pattern")
+});
+
+fn mask_references(text: &str, chinese: bool) -> Cow<'_, str> {
+    if !text.contains(['/', '\\', '`']) {
+        return Cow::Borrowed(text);
+    }
+    let (path_word, link_word) = if chinese {
+        REFERENCE_WORDS_ZH
+    } else {
+        REFERENCE_WORDS_EN
+    };
+    let code_removed = INLINE_CODE.replace_all(text, |code: &Captures<'_>| {
+        if code[1].len() != code[3].len() {
+            return code[0].to_owned();
+        }
+        let content = &code[2];
+        // Code delimiters let us recognize a complete path containing spaces
+        // without accidentally eating ordinary words that follow it.
+        if is_delimited_path_with_spaces(content) {
+            return path_word.to_owned();
+        }
+        content.to_owned()
+    });
+    let quoted_paths = QUOTED_PATH.replace_all(&code_removed, |quoted: &Captures<'_>| {
+        let content = quoted.iter().skip(1).flatten().next().unwrap();
+        if is_delimited_path_with_spaces(content.as_str()) {
+            return path_word.to_owned();
+        }
+        quoted[0].to_owned()
+    });
+    let replaced = SPOKEN_REFERENCES.replace_all(&quoted_paths, |matched: &Captures<'_>| {
+        let token = &matched[0];
+        let bare = token.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if matched.name("unix").is_some()
+            && (bare.eq_ignore_ascii_case("and/or")
+                || bare
+                    .split('/')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+        {
+            return token.to_owned();
+        }
+        let word = if matched.name("link").is_some() {
+            link_word
+        } else {
+            path_word
+        };
+        format!("{word}{}", &token[bare.len()..])
+    });
+    if let Cow::Owned(result) = replaced {
+        return Cow::Owned(result);
+    }
+    match quoted_paths {
+        Cow::Owned(result) => Cow::Owned(result),
+        Cow::Borrowed(_) => code_removed,
+    }
+}
+
+fn is_delimited_path_with_spaces(text: &str) -> bool {
+    static PATH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^(?:[A-Za-z]:\\[^/:*?"<>|]+|\\\\[^\\/:*?"<>|]+\\[^/:*?"<>|]+|(?:~|\.\.?)?/(?:[^/:"<>|]+/)+[^/:"<>|]+)$"#)
+            .unwrap()
+    });
+    text.contains(' ') && PATH.is_match(text)
+}
 
 /// Counts key presses in transit and dispatch receipts in flight. A new turn
 /// owns its own guard, including when an old receipt arrives during that turn.
@@ -126,6 +227,8 @@ enum Stage {
 }
 
 fn stage(text: &str) -> Stage {
+    // The shared direct check already rejects both slash types, including all
+    // paths and links recognized by the reply filter.
     if text.chars().take(SHORT_LIMIT + 1).count() > SHORT_LIMIT {
         Stage::Summary
     } else if TtsController::is_direct_text(text) && !has_spoken_formatting(text) {
@@ -152,9 +255,24 @@ fn prepare(
     token: &CancelToken,
     phase: &Mutex<ReadingPhase>,
 ) -> Result<(String, i64), LlmStageError> {
+    prepare_with_cleanup(text, settings, token, phase, llm_stage::run_llm_stage)
+}
+
+fn prepare_with_cleanup(
+    text: &str,
+    settings: &mut AppSettings,
+    token: &CancelToken,
+    phase: &Mutex<ReadingPhase>,
+    cleanup: impl FnOnce(
+        crate::llm::LLMConfig,
+        &str,
+        &str,
+        &CancelToken,
+    ) -> Result<String, LlmStageError>,
+) -> Result<(String, i64), LlmStageError> {
     let chinese = resolve_ui_locale(&settings.ui_language) == LOCALE_ZH_CN;
     match stage(text) {
-        Stage::Direct => Ok((text.trim().to_owned(), 0)),
+        Stage::Direct => Ok((mask_references(text.trim(), chinese).into_owned(), 0)),
         Stage::Clean => {
             #[derive(serde::Deserialize)]
             struct Prompt {
@@ -175,15 +293,24 @@ fn prepare(
             } else {
                 &PROMPTS.preprocess.en
             };
-            let steps = if chinese {
-                "已有顺序的操作步骤用口语表达序号，例如「第一步……第二步……」，保留原顺序和原文语言。"
+            let (path_word, link_word) = if chinese {
+                REFERENCE_WORDS_ZH
             } else {
-                "Speak the numbering of ordered instructions (for example, “Step one… Step two…”), preserving their order and original language."
+                REFERENCE_WORDS_EN
             };
-            let prompt = format!("{prompt}\n\n{steps}");
+            let reply_instructions = if chinese {
+                format!("已有顺序的操作步骤用口语表达序号，例如「第一步……第二步……」，保留原顺序和原文语言。\n\n\
+                 文件路径、网址、命令、代码、哈希和 ID 一律不逐字念。用一句话说明它是什么或做什么，例如「打开配置文件」；\
+                 不知道具体用途时，路径说「{path_word}」，链接说「{link_word}」。不要保留原串供朗读。")
+            } else {
+                format!("Speak the numbering of ordered instructions (for example, “Step one… Step two…”), preserving their order and original language.\n\n\
+                 Never read paths, URLs, commands, code, hashes or IDs verbatim. Describe what each one is or does in one sentence, for example, \
+                 “Open the configuration file”. If the purpose is unclear, say “{path_word}” or “{link_word}”. Do not leave the original string in the script.")
+            };
+            let prompt = format!("{prompt}\n\n{reply_instructions}");
             let config = build_llm_config_for_key(settings, &settings.tts_llm_provider_key);
-            let result = llm_stage::run_llm_stage(config, &prompt, text, token)?;
-            Ok((result, 1))
+            let result = cleanup(config, &prompt, text, token)?;
+            Ok((mask_references(&result, chinese).into_owned(), 1))
         }
         Stage::Summary => {
             settings.tts_summary_prompt_template = None;
@@ -558,6 +685,110 @@ mod tests {
         tick(IDLE_WAIT).await;
         f.expect_start("Queued reply.")
             .end(ReplySpeechEnd::Finished);
+    }
+
+    #[test]
+    fn masks_paths_and_links_without_changing_surrounding_prose() {
+        assert_eq!(
+            mask_references(
+                r"Open C:\Fixture\settings.ini then consult example.test.",
+                false
+            ),
+            "Open this path then consult example.test."
+        );
+        assert_eq!(
+            mask_references(
+                r"Open C:\Mock\config file.ini or C:/Mock/settings.ini.",
+                false
+            ),
+            "Open this path or this path."
+        );
+        assert_eq!(
+            mask_references(r"Open \\host\share\ or visit http://[::1].", false),
+            "Open this path or visit this link."
+        );
+        for (input, expected) in [
+            (
+                r"打开C:\Fixture\settings.ini，然后保存。",
+                "打开这个路径，然后保存。",
+            ),
+            (
+                r"将C:\Fixture\settings.ini复制过去。",
+                "将这个路径复制过去。",
+            ),
+            (
+                r"Open C:\Program Files\Fixture\settings.ini now.",
+                "Open 这个路径 now.",
+            ),
+            (r"打开\\host\share\settings.ini。", "打开这个路径。"),
+            ("参阅/usr/local/settings.ini即可。", "参阅这个路径即可。"),
+            ("参阅./docs/guide.md。", "参阅这个路径。"),
+            ("参阅docs/guide.md。", "参阅这个路径。"),
+            ("访问file:///C:/Fixture/settings.ini。", "访问这个链接。"),
+            ("访问http://example.test/docs。", "访问这个链接。"),
+            (
+                "访问https://example.test/docs?q=sample#part。",
+                "访问这个链接。",
+            ),
+            (r"打开`C:\Fixture\settings.ini`。", "打开这个路径。"),
+            (r"打开``C:\Fixture\settings.ini``。", "打开这个路径。"),
+            ("打开 `/mock path/example.txt`。", "打开 这个路径。"),
+            (
+                r#"打开"C:\Mock Folder\config file.ini"。"#,
+                "打开这个路径。",
+            ),
+            (
+                "选择和/或，然后输入 1/2 或 and/or。",
+                "选择和/或，然后输入 1/2 或 and/or。",
+            ),
+            ("把 `ready` 念出来。", "把 ready 念出来。"),
+        ] {
+            assert_eq!(mask_references(input, true), expected, "{input}");
+        }
+        assert_eq!(
+            mask_references("Open `/opt/fixture` or https://example.test/docs.", false),
+            "Open this path or this link."
+        );
+    }
+
+    #[test]
+    fn path_forms_do_not_bypass_cleanup() {
+        for text in [
+            r"Open C:\Fixture\settings.ini.",
+            r"Open \\host\share\settings.ini.",
+            "Open /opt/fixture.",
+            "Open docs/guide.md.",
+            "Read file:///C:/Fixture/settings.ini.",
+            "Read https://example.test/docs.",
+        ] {
+            assert_eq!(stage(text), Stage::Clean, "{text}");
+        }
+        assert_eq!(stage("Open the settings."), Stage::Direct);
+    }
+
+    #[test]
+    fn short_reply_cleanup_does_not_speak_a_literal_path_echoed_by_the_model() {
+        let text = r"Open C:\Fixture\settings.ini or visit https://example.test/docs.";
+        assert_eq!(stage(text), Stage::Clean);
+        let token = crate::tts::SessionSlot::default().claim();
+        let mut settings = AppSettings {
+            ui_language: "en-US".into(),
+            ..Default::default()
+        };
+        let staged = prepare_with_cleanup(
+            text,
+            &mut settings,
+            &token,
+            &Mutex::new(ReadingPhase::Preparing),
+            |_, prompt, input, _| {
+                assert_eq!(input, text);
+                assert!(prompt
+                    .contains("Never read paths, URLs, commands, code, hashes or IDs verbatim."));
+                Ok(input.to_owned())
+            },
+        )
+        .unwrap();
+        assert_eq!(staged, ("Open this path or visit this link.".to_owned(), 1));
     }
 
     #[test]

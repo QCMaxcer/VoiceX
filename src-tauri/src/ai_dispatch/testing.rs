@@ -1,6 +1,7 @@
 use super::{
-    orca::{CliOutput, Executor, Job, RunError, TurnResult},
-    DispatchService,
+    notification,
+    orca::{CliOutput, Executor, Job, RunError},
+    DispatchNotice, DispatchService,
 };
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -61,13 +62,15 @@ pub(crate) struct TestIo {
     pub service: DispatchService,
     pub calls: mpsc::UnboundedReceiver<Invocation>,
     pub copies: Arc<Mutex<Vec<String>>>,
-    pub notices: mpsc::UnboundedReceiver<(&'static str, String)>,
+    pub notices: mpsc::UnboundedReceiver<String>,
+    pub hud: mpsc::UnboundedReceiver<DispatchNotice>,
 }
 
 impl TestIo {
     pub fn new(copy_ok: bool) -> Self {
         let (sender, calls) = mpsc::unbounded_channel();
         let (notify, notices) = mpsc::unbounded_channel();
+        let (show, hud) = mpsc::unbounded_channel();
         let copies = Arc::<Mutex<Vec<String>>>::default();
         let copy = copies.clone();
         let service = DispatchService {
@@ -76,14 +79,10 @@ impl TestIo {
                 copy.lock().unwrap().push(text.to_owned());
                 copy_ok
             }),
-            notify: Arc::new(move |_, _, turn| {
-                let result = match turn {
-                    TurnResult::Reply(reply) => ("reply", reply.unwrap_or_default()),
-                    TurnResult::Timeout => ("timeout", String::new()),
-                    TurnResult::Failed => ("failed", String::new()),
-                };
-                let _ = notify.send(result);
+            notify: Arc::new(move |_, locale, notice, _| {
+                let _ = notify.send(notification::notification_body(locale, notice));
             }),
+            test_hud: Some(show),
             shutdown: CancellationToken::new(),
         };
         Self {
@@ -91,6 +90,7 @@ impl TestIo {
             calls,
             copies,
             notices,
+            hud,
         }
     }
 }

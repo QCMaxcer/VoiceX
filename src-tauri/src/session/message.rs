@@ -148,8 +148,7 @@ pub enum SessionMessage {
         lookup: Option<crate::ai_dispatch::LookupResult>,
     },
     DispatchDone {
-        submission: crate::ai_dispatch::Submission,
-        notice: crate::ai_dispatch::DispatchNotice,
+        receipt: crate::ai_dispatch::DispatchReceipt,
     },
     InjectDone {
         text: String,

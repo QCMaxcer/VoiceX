@@ -473,7 +473,7 @@ impl SessionController {
             }
 
             let llm_result = if let Some(correction) = correction {
-                let result = correction.correct(&text).await;
+                let result = correction.correct(&text, matches!(output_target, OutputTarget::Cursor)).await;
                 controller.send_message(SessionMessage::CorrectingStop { injection_epoch });
                 result
             } else {

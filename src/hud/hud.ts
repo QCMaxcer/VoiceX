@@ -759,9 +759,9 @@ function updateBatchPreview(hasText: boolean) {
 function renderTranscript() {
   const showError = currentMode === "error";
   // Trim caption punctuation before measuring the displayed text.
-  const rawText = dispatchNotice ? dispatchNoticeText(dispatchNotice)
-    : showError ? errorText()
-    : isCaptionMode() ? trimCaptionPunctuation(captionText)
+  const rawText = showError && !dispatchNotice ? errorText()
+    : isCaptionMode() && !showError ? trimCaptionPunctuation(captionText)
+    : dispatchNotice ? dispatchNoticeText(dispatchNotice)
     : partialText || lastNonEmptyText;
   // Only dictation has words still in flux; during post-recording refinement
   // the entire streaming draft dims evenly as a single provisional snapshot.
@@ -972,7 +972,15 @@ function handleTranscriptUpdate(
   renderTranscript();
 }
 
+function clearDispatchNotice() {
+  if (!dispatchNotice) return;
+  const wasError = dispatchNotice.key !== "dispatchSent" && currentMode === "error";
+  dispatchNotice = null;
+  if (wasError) updateStatus("idle");
+}
+
 function handleErrorUpdate(message: string | undefined) {
+  if (message) clearDispatchNotice();
   currentErrorMessage = message?.trim() ?? "";
   if (currentErrorMessage) {
     updateStatus("error");
@@ -1139,10 +1147,9 @@ async function initListeners() {
   });
 
   await add<DispatchNotice | null>("state:dispatch_notice", ({ payload }) => {
-    const clearError = dispatchNotice && !payload && currentMode === "error";
+    clearDispatchNotice();
     dispatchNotice = payload;
     if (payload) updateStatus(payload.key === "dispatchSent" ? "idle" : "error");
-    else if (clearError) updateStatus("idle");
     renderIntentChip();
     renderTranscript();
   });
@@ -1155,6 +1162,7 @@ async function initListeners() {
     "state:reading",
     (event: { payload?: { phase?: string; kind?: string; source?: string; part?: number; total?: number } }) => {
     const phase = event.payload?.phase;
+    if (phase) clearDispatchNotice();
     // The kind arrives with every phase of a session; it is set before the
     // status so the chip drawn by updateStatus is already the right one.
     const kind = event.payload?.kind;
@@ -1183,6 +1191,7 @@ async function initListeners() {
     (event: { payload?: { text?: string | null } }) => {
       captionText = event.payload?.text ?? "";
       if (isCaptionMode()) {
+        if (captionText) clearDispatchNotice();
         renderTranscript();
       }
     },
@@ -1243,6 +1252,8 @@ async function initListeners() {
       const held = [...heldEvents.values()];
       heldEvents.clear();
       held.forEach((apply) => apply());
+      clearDispatchNotice();
+      dispatchTarget = null;
       cancelBatchPreviewTimer();
       batchPreviewVisible = false;
       const mode = event.payload?.mode;
@@ -1264,6 +1275,7 @@ async function initListeners() {
       capsuleSnapNext = true;
       capsuleFloorWidth = 0;
       enterHud();
+      renderIntentChip();
       renderTranscript();
     },
   );

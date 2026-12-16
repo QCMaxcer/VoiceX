@@ -90,51 +90,96 @@ impl LookupResult {
     pub(crate) fn commit(
         self,
         service: DispatchService,
-        submission: Submission,
+        text: String,
         locale: String,
-    ) -> impl std::future::Future<Output = (Submission, DispatchNotice)> + Send + 'static {
-        let mut bot = self.bot.name;
+    ) -> impl std::future::Future<Output = DispatchReceipt> + Send + 'static {
         let pending = self.chat.map(|chat| {
-            let receipt = orca::start_send(
-                service.executor.as_ref(),
-                &chat,
-                &submission.final_text.text,
-            );
+            let receipt = orca::start_send(service.executor.as_ref(), &chat, &text);
             (chat, receipt)
         });
         async move {
+            let mut bot = self.bot.name;
+            let mut destination = None;
             let status = match pending {
                 Ok((chat, receipt)) => match receipt.await {
                     Ok(request_id) => {
                         bot.clone_from(&chat.bot);
-                        service.follow(
-                            chat,
-                            request_id,
-                            submission.final_text.text.clone(),
-                            locale,
-                        );
+                        service.follow(chat, request_id, text.clone(), locale.clone());
                         DispatchStatus::Sent
                     }
-                    Err(status) => status,
+                    Err(status) => {
+                        destination = Some(chat);
+                        status
+                    }
                 },
                 Err(status) => status,
             };
-            let copied =
-                status != DispatchStatus::Sent && (service.copy)(&submission.final_text.text);
-            (
-                submission,
-                DispatchNotice {
-                    status,
-                    bot,
-                    copied,
-                },
-            )
+            DispatchReceipt {
+                bot,
+                text,
+                status,
+                locale,
+                service,
+                destination,
+            }
+        }
+    }
+}
+
+/// The background receipt owns its data, never the active recording or its history.
+pub struct DispatchReceipt {
+    bot: String,
+    text: String,
+    status: DispatchStatus,
+    locale: String,
+    service: DispatchService,
+    destination: Option<orca::Chat>,
+}
+
+impl fmt::Debug for DispatchReceipt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DispatchReceipt")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DispatchReceipt {
+    pub(crate) fn sent(&self) -> bool {
+        self.status == DispatchStatus::Sent
+    }
+
+    // Called only while the HUD is reserved for this receipt.
+    pub(crate) fn notice(&self) -> DispatchNotice {
+        DispatchNotice {
+            status: self.status,
+            bot: self.bot.clone(),
+            copied: !self.sent() && (self.service.copy)(&self.text),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn show_in_test_hud(&self) -> bool {
+        self.service
+            .test_hud
+            .as_ref()
+            .is_some_and(|hud| hud.send(self.notice()).is_ok())
+    }
+
+    pub(crate) fn notify_if_unsent(&self) {
+        if !self.sent() && !self.service.shutdown.is_cancelled() {
+            let notice = if self.status == DispatchStatus::Uncertain {
+                notification::Notice::SendUncertain
+            } else {
+                notification::Notice::SendFailed
+            };
+            (self.service.notify)(&self.bot, &self.locale, notice, self.destination.as_ref());
         }
     }
 }
 
 type CopyText = dyn Fn(&str) -> bool + Send + Sync;
-type Notify = dyn Fn(&orca::Chat, &str, orca::TurnResult) + Send + Sync;
+type Notify = dyn Fn(&str, &str, notification::Notice, Option<&orca::Chat>) + Send + Sync;
 
 #[derive(Clone)]
 pub(crate) struct DispatchService {
@@ -142,6 +187,8 @@ pub(crate) struct DispatchService {
     copy: Arc<CopyText>,
     notify: Arc<Notify>,
     shutdown: CancellationToken,
+    #[cfg(test)]
+    test_hud: Option<tokio::sync::mpsc::UnboundedSender<DispatchNotice>>,
 }
 
 impl DispatchService {
@@ -163,6 +210,8 @@ impl DispatchService {
             }),
             notify: Arc::new(notify),
             shutdown,
+            #[cfg(test)]
+            test_hud: None,
         })
     }
 
@@ -183,7 +232,7 @@ impl DispatchService {
                 _ = service.shutdown.cancelled() => {}
                 result = orca::wait_for_reply(service.executor.as_ref(), &chat, &request_id, &text) => {
                     if !service.shutdown.is_cancelled() {
-                        (service.notify)(&chat, &locale, result);
+                        (service.notify)(&chat.bot, &locale, notification::Notice::Turn(result), Some(&chat));
                     }
                 }
             }

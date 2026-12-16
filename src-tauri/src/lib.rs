@@ -223,7 +223,8 @@ pub fn init_app(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     app.manage(ai_dispatch::ConfigFile::initialize(
         &app_data_dir,
-        &persisted_settings.translation_trigger_mode,
+        // The UI cache substitutes defaults for malformed settings. Inheritance must not.
+        || storage::with_db(storage::read_settings_for_update).map(|s| s.translation_trigger_mode),
     )?);
     app.manage(ai_dispatch::DispatchService::desktop(app.handle())?);
 

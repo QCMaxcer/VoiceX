@@ -1,4 +1,4 @@
-use crate::ai_dispatch::{DispatchNotice, DispatchStatus, FinalText};
+use crate::ai_dispatch::{DispatchReceipt, FinalText};
 use crate::session::{
     InjectionOutcome, ASR_FINAL_WAIT_MS, ERROR_HIDE_DELAY_MS, FINALIZE_HIDE_DELAY_MS,
 };
@@ -60,30 +60,30 @@ impl SessionController {
 
     pub(in crate::session) fn handle_dispatch_done_state(
         &self,
-        state: &mut AppState,
-        final_text: FinalText,
-        notice: DispatchNotice,
+        state: &AppState,
+        receipt: DispatchReceipt,
     ) {
-        self.persist_final_text(state, final_text, None);
-        state.dispatch_notice_visible = true;
-        self.cancel_audio_level_task();
-        if let Some(hud) = self.hud_service() {
-            hud.emit_dispatch_notice(&notice);
+        if !super::super::session_is_active(state) {
+            let delay = if receipt.sent() {
+                FINALIZE_HIDE_DELAY_MS
+            } else {
+                ERROR_HIDE_DELAY_MS
+            };
+            if let Some(hud) = self.hud_service() {
+                if let Some(generation) = hud.show_dispatch_notice(|| receipt.notice()) {
+                    hud.finish_presentation(generation, delay);
+                    return;
+                }
+            }
+            #[cfg(test)]
+            if receipt.show_in_test_hud() {
+                return;
+            }
         }
-        let delay = if notice.status == DispatchStatus::Sent {
-            FINALIZE_HIDE_DELAY_MS
-        } else {
-            ERROR_HIDE_DELAY_MS
-        };
-        self.schedule_cleanup(
-            delay,
-            crate::session::SessionMessage::FinalizeHideReady {
-                audio_epoch: self.current_audio_epoch(),
-            },
-        );
+        receipt.notify_if_unsent();
     }
 
-    fn persist_final_text(
+    pub(in crate::session) fn persist_final_text(
         &self,
         state: &mut AppState,
         final_text: FinalText,

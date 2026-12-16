@@ -71,8 +71,6 @@ pub struct AppState {
     pub recording_style: Option<RecordingStyle>,
     pub intent: ProcessingIntent,
     pub(crate) output_target: OutputTarget,
-    pub(crate) dispatch_committed: bool,
-    pub(crate) dispatch_notice_visible: bool,
     pub is_recording: bool,
     pub is_correcting: bool,
     pub transcript_text: String,
@@ -144,8 +142,6 @@ impl AppState {
             recording_style: None,
             intent: ProcessingIntent::Assistant,
             output_target: OutputTarget::Cursor,
-            dispatch_committed: false,
-            dispatch_notice_visible: false,
             is_recording: false,
             is_correcting: false,
             transcript_text: String::new(),
@@ -408,8 +404,6 @@ impl AppState {
         self.session_state = HotkeySessionState::Idle;
         self.recording_style = None;
         self.set_tap_mode(0);
-        self.dispatch_committed = false;
-        self.dispatch_notice_visible = false;
         self.is_recording = false;
         self.is_correcting = false;
         self.transcript_text.clear();

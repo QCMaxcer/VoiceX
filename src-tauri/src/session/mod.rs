@@ -553,7 +553,7 @@ impl SessionController {
                 }
             }
             SessionMessage::DispatchReady { submission, lookup } => {
-                if !state.injection_in_progress || state.dispatch_committed
+                if !state.injection_in_progress
                     || !matches!(state.output_target, OutputTarget::AiDispatch(_))
                     || self.injection_epoch.load(Ordering::SeqCst) != submission.epoch
                     || self.injection_cancel_flag.load(Ordering::SeqCst)
@@ -568,21 +568,18 @@ impl SessionController {
                 let service = self.dispatch_service().expect("dispatch lookup requires a service");
                 let locale = state.dictation.as_ref().expect("active dictation").settings.ui_language.clone();
                 let controller = self.clone();
-                // Only this coordinator can accept Esc or grant the send job.
-                // Once granted, neither the receipt nor its history is cancellable.
-                state.dispatch_committed = true;
-                let pending = lookup.commit(service, submission, locale);
+                // Commit and hand history ownership off before spawning send. The coordinator
+                // cannot accept another Esc until this turn returns, with the session already idle.
+                let text = submission.final_text.text.clone();
+                self.persist_final_text(state, submission.final_text, None);
+                self.hide_hud_and_reset_state(state);
+                let pending = lookup.commit(service, text, locale);
                 tauri::async_runtime::spawn(async move {
-                    let (submission, notice) = pending.await;
-                    controller.send_message(SessionMessage::DispatchDone { submission, notice });
+                    controller.send_message(SessionMessage::DispatchDone { receipt: pending.await });
                 });
             }
-            SessionMessage::DispatchDone { submission, notice } => {
-                if state.dispatch_committed && state.injection_in_progress
-                    && self.injection_epoch.load(Ordering::SeqCst) == submission.epoch
-                {
-                    self.handle_dispatch_done_state(state, submission.final_text, notice);
-                }
+            SessionMessage::DispatchDone { receipt } => {
+                self.handle_dispatch_done_state(state, receipt);
             }
             SessionMessage::InjectDone {
                 text,
@@ -1157,9 +1154,6 @@ impl SessionController {
     }
 
     fn handle_cancel_session_state(&self, state: &mut AppState, reason: CancelReason) {
-        if state.dispatch_committed && state.injection_in_progress {
-            return;
-        }
         log::info!("Cancelling session: {:?}", reason);
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         crate::post_edit::coordinator::cancel();

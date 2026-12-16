@@ -17,7 +17,7 @@ impl SessionController {
     }
 
     pub(in crate::session) fn on_hotkey_pressed_at(&self, state: &mut AppState, at: Instant) {
-        if state.terminal_error_message.is_some() || state.dispatch_notice_visible {
+        if state.terminal_error_message.is_some() {
             // The microphone has been released. The next press can start
             // immediately, including after a provider switch.
             self.hide_hud_and_reset_state(state);

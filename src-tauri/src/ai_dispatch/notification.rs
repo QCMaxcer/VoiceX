@@ -5,6 +5,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::orca::{self, Chat, Executor, TurnResult};
 
+pub(super) enum Notice {
+    Turn(TurnResult),
+    SendFailed,
+    SendUncertain,
+}
+
 const CHAT_KEY: &str = "voicexDispatchChat";
 const BOT_KEY: &str = "voicexDispatchBot";
 
@@ -12,7 +18,7 @@ pub(super) fn register(
     app: &AppHandle,
     executor: Arc<dyn Executor>,
     shutdown: CancellationToken,
-) -> Result<impl Fn(&Chat, &str, TurnResult) + Send + Sync + 'static> {
+) -> Result<impl Fn(&str, &str, Notice, Option<&Chat>) + Send + Sync + 'static> {
     app.notification().on_action(move |action| {
         if shutdown.is_cancelled() {
             return;
@@ -32,21 +38,23 @@ pub(super) fn register(
         });
     })?;
     let app = app.clone();
-    Ok(move |chat: &Chat, locale: &str, turn| {
-        let body = notification_body(locale, turn);
-        if app
-            .notification()
-            .builder()
-            .title(&chat.bot)
-            .body(body)
-            .extra(CHAT_KEY, &chat.id)
-            .extra(BOT_KEY, chat.uuid.to_string())
-            .show()
-            .is_err()
-        {
-            log::warn!("Could not show dispatch reply notification");
-        }
-    })
+    Ok(
+        move |bot: &str, locale: &str, notice, destination: Option<&Chat>| {
+            let mut builder = app
+                .notification()
+                .builder()
+                .title(bot)
+                .body(notification_body(locale, notice));
+            if let Some(chat) = destination {
+                builder = builder
+                    .extra(CHAT_KEY, &chat.id)
+                    .extra(BOT_KEY, chat.uuid.to_string());
+            }
+            if builder.show().is_err() {
+                log::warn!("Could not show dispatch notification");
+            }
+        },
+    )
 }
 
 fn tapped_chat(action: &ActionPerformed) -> Option<(&str, uuid::Uuid)> {
@@ -59,16 +67,20 @@ fn tapped_chat(action: &ActionPerformed) -> Option<(&str, uuid::Uuid)> {
     Some((id, uuid))
 }
 
-fn notification_body(locale: &str, turn: TurnResult) -> String {
+pub(super) fn notification_body(locale: &str, notice: Notice) -> String {
     let chinese = crate::ui_locale::resolve_ui_locale(locale) == crate::ui_locale::LOCALE_ZH_CN;
-    match (turn, chinese) {
-        (TurnResult::Reply(Some(reply)), _) => return reply,
-        (TurnResult::Reply(None), true) => "回完了，去 Orca 看",
-        (TurnResult::Reply(None), false) => "Done. Check Orca for the reply.",
-        (TurnResult::Timeout, true) => "还在处理，结果去 Orca 看",
-        (TurnResult::Timeout, false) => "Still working. Check Orca for the result.",
-        (TurnResult::Failed, true) => "这次没回成功，去 Orca 看看",
-        (TurnResult::Failed, false) => "The reply didn't finish. Check Orca.",
+    match (notice, chinese) {
+        (Notice::SendFailed, true) => "没发出去，原话在 VoiceX 历史里",
+        (Notice::SendFailed, false) => "Not sent. The text is in VoiceX history.",
+        (Notice::SendUncertain, true) => "不确定发出去没有，去 Orca 看一下",
+        (Notice::SendUncertain, false) => "Not sure it was sent. Check Orca.",
+        (Notice::Turn(TurnResult::Reply(Some(reply))), _) => return reply,
+        (Notice::Turn(TurnResult::Reply(None)), true) => "回完了，去 Orca 看",
+        (Notice::Turn(TurnResult::Reply(None)), false) => "Done. Check Orca for the reply.",
+        (Notice::Turn(TurnResult::Timeout), true) => "还在处理，结果去 Orca 看",
+        (Notice::Turn(TurnResult::Timeout), false) => "Still working. Check Orca for the result.",
+        (Notice::Turn(TurnResult::Failed), true) => "这次没回成功，去 Orca 看看",
+        (Notice::Turn(TurnResult::Failed), false) => "The reply didn't finish. Check Orca.",
     }
     .to_owned()
 }

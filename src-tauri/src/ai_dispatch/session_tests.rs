@@ -30,6 +30,7 @@ fn new_session(
         asr_provider_type: "google".into(),
         enable_llm_correction: false,
         remove_trailing_punctuation: false,
+        ui_language: "en-US".into(),
         ..Default::default()
     }));
     state.handle_hotkey_released_at(t + Duration::from_millis(30));
@@ -168,7 +169,16 @@ async fn dispatch_and_translation_override_each_other_and_commit_once() {
     ));
     assert!(io.calls.try_recv().is_err());
 
-    for (index, is_lost) in [false, true].into_iter().enumerate() {
+    for (index, (active, status)) in [
+        (false, DispatchStatus::Sent),
+        (false, DispatchStatus::Uncertain),
+        (true, DispatchStatus::Sent),
+        (true, DispatchStatus::FailOther),
+        (true, DispatchStatus::Uncertain),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut io = TestIo::new(false);
         let (controller, mut state, mut rx) =
             new_session(&io, config(TapTrigger::TripleTap, TapTrigger::DoubleTap), 3);
@@ -178,54 +188,78 @@ async fn dispatch_and_translation_override_each_other_and_commit_once() {
         recv(&mut io.calls).await.home();
         let ready = recv(&mut rx).await;
         controller.handle_coordinated_message(&mut state, ready);
-
         let accepting = recv(&mut io.calls).await;
         assert_eq!(
             &accepting.args,
             &["agent", "send", "home-fixture", "--text=X", "--json"]
         );
-        let epoch = controller.injection_epoch.load(Ordering::SeqCst);
-        escape(&controller, &mut state);
-        assert!(state.dispatch_committed && state.injection_in_progress);
-        assert_eq!(controller.injection_epoch.load(Ordering::SeqCst), epoch);
-        if is_lost {
-            accepting.lost();
-        } else {
-            accepting.respond(0, json!({"ok":true,"result":{"status":"accepted","receipt":{"requestId":"request-fixture"}}}));
+        assert_eq!(state.session_state, HotkeySessionState::Idle);
+        let old_epoch = controller.current_audio_epoch();
+        // The history is already handed off while send is still blocked.
+        let record_id = wait_for_dispatch_history(index + 1).await;
+        if active {
+            controller.handle_coordinated_message(
+                &mut state,
+                SessionMessage::HotkeyPressed { at: Instant::now() },
+            );
+            assert_eq!(state.session_state, HotkeySessionState::Pending);
+            assert!(state.is_recording);
+            assert!(matches!(
+                recv(&mut rx).await,
+                SessionMessage::AudioStartFailed { .. }
+            ));
+        }
+        match status {
+            DispatchStatus::Uncertain => accepting.lost(),
+            DispatchStatus::FailOther => accepting.respond(1, json!({"ok":false,"error":{"code":"invalid_argument"}})),
+            DispatchStatus::Sent => accepting.respond(0, json!({"ok":true,"result":{"status":"accepted","receipt":{"requestId":"request-fixture"}}})),
+            _ => unreachable!(),
         }
         let done = recv(&mut rx).await;
-        let SessionMessage::DispatchDone { submission, notice } = done else {
-            panic!("dispatch must not produce an injection receipt");
-        };
-        let expected = if is_lost {
-            DispatchStatus::Uncertain
-        } else {
-            DispatchStatus::Sent
-        };
-        assert_eq!(notice.status, expected);
-        assert!(!notice.copied, "failed copy must not be reported as copied");
-        assert_eq!(io.copies.lock().unwrap().len(), usize::from(is_lost));
-        controller.handle_coordinated_message(
-            &mut state,
-            SessionMessage::DispatchDone { submission, notice },
+        assert!(
+            matches!(done, SessionMessage::DispatchDone { .. }),
+            "dispatch must not produce an injection receipt"
         );
-        assert!(state.dispatch_notice_visible);
-        assert!(!state.injection_in_progress);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let rows = crate::storage::get_history(10, 0).unwrap();
-                if rows.len() > index {
-                    assert_eq!(rows.len(), index + 1);
-                    assert_eq!(rows[0].text, "X");
-                    assert!(rows[0].target_app_key.is_none());
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        controller.handle_coordinated_message(&mut state, done);
+        if active {
+            assert!(state.is_recording);
+            assert!(io.hud.try_recv().is_err());
+            assert!(io.copies.lock().unwrap().is_empty());
+            match status {
+                DispatchStatus::FailOther => assert_eq!(
+                    recv(&mut io.notices).await,
+                    "Not sent. The text is in VoiceX history."
+                ),
+                DispatchStatus::Uncertain => assert_eq!(
+                    recv(&mut io.notices).await,
+                    "Not sure it was sent. Check Orca."
+                ),
+                _ => assert!(io.notices.try_recv().is_err()),
             }
-        })
-        .await
-        .unwrap();
-        if !is_lost {
+            escape(&controller, &mut state);
+            assert_eq!(state.session_state, HotkeySessionState::Idle);
+        } else {
+            // A finalized dictation's queued message is still current for this audio epoch.
+            controller.handle_coordinated_message(
+                &mut state,
+                SessionMessage::FinalizeHideReady {
+                    audio_epoch: old_epoch,
+                },
+            );
+            assert_eq!(state.session_state, HotkeySessionState::Idle);
+            assert_eq!(controller.current_audio_epoch(), old_epoch);
+            let notice = recv(&mut io.hud).await;
+            assert_eq!(notice.status, status);
+            assert!(!notice.copied, "failed copy must not be reported as copied");
+            assert_eq!(
+                io.copies.lock().unwrap().len(),
+                usize::from(status != DispatchStatus::Sent)
+            );
+        }
+        let rows = crate::storage::get_history(10, 0).unwrap();
+        assert_eq!(rows.len(), index + 1);
+        assert_eq!(rows.iter().filter(|row| row.id == record_id).count(), 1);
+        if status == DispatchStatus::Sent {
             let waiting = recv(&mut io.calls).await;
             assert_eq!(
                 &waiting.args,
@@ -249,8 +283,113 @@ async fn dispatch_and_translation_override_each_other_and_commit_once() {
                 &["agent", "read", "home-fixture", "--limit", "20", "--json"]
             );
             reading.respond(0, json!({"ok":true,"result":{"entries":[{"kind":"message","role":"user","text":"X"},{"kind":"message","role":"assistant","text":"A. B."}]}}));
-            assert_eq!(recv(&mut io.notices).await, ("reply", "A.".into()));
+            assert_eq!(recv(&mut io.notices).await, "A.");
         }
         assert!(io.calls.try_recv().is_err());
     }
+}
+
+async fn wait_for_dispatch_history(count: usize) -> String {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let rows = crate::storage::get_history(10, 0).unwrap();
+            if rows.len() >= count {
+                assert_eq!(rows.len(), count);
+                assert_eq!(rows[0].text, "X");
+                assert!(rows[0].target_app_key.is_none());
+                break rows[0].id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn dispatch_correction_does_not_log_request_or_reply_at_debug_level() {
+    const CHILD: &str = "VOICEX_DISPATCH_LOG_TEST";
+    const INPUT: &str = "dispatch-private-original-marker";
+    const OUTPUT: &str = "dispatch-private-corrected-marker";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "session::dispatch_tests::dispatch_correction_does_not_log_request_or_reply_at_debug_level", "--nocapture"])
+            .env(CHILD, "1")
+            .env("VOICEX_LLM_DIAG", "1")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .output()
+            .unwrap();
+        let logs = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+            "{logs}"
+        );
+        assert!(logs.contains("LLM correction done") && logs.contains("debug logger enabled"));
+        assert!(
+            !logs.contains(INPUT) && !logs.contains(OUTPUT),
+            "dispatch markers leaked into logs"
+        );
+        return;
+    }
+
+    env_logger::Builder::new()
+        .filter_level(log::LevelFilter::Debug)
+        .try_init()
+        .unwrap();
+    log::debug!("debug logger enabled");
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", server.local_addr().unwrap());
+    let http = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = server.accept().await.unwrap();
+        let mut buf = Vec::new();
+        loop {
+            let mut chunk = [0; 4096];
+            let count = socket.read(&mut chunk).await.unwrap();
+            assert_ne!(count, 0);
+            buf.extend_from_slice(&chunk[..count]);
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let len: usize = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                if buf.len() >= end + 4 + len {
+                    break;
+                }
+            }
+        }
+        assert!(String::from_utf8_lossy(&buf).contains(INPUT));
+        let reply = json!({"choices":[{"message":{"role":"assistant","content":OUTPUT},"finish_reason":"stop"}]}).to_string();
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+        socket.write_all(response.as_bytes()).await.unwrap();
+    });
+    let mut io = TestIo::new(false);
+    let (controller, mut state, mut rx) =
+        new_session(&io, config(TapTrigger::DoubleTap, TapTrigger::Off), 2);
+    state.bind_dictation(Arc::new(AppSettings {
+        enable_llm_correction: true,
+        llm_provider_type: "openai".into(),
+        llm_openai_api_key: "test-only".into(),
+        llm_openai_base_url: url,
+        remove_trailing_punctuation: false,
+        ..Default::default()
+    }));
+    state.session_final_text = INPUT.into();
+    controller.maybe_inject_final_state(&mut state);
+    assert!(matches!(
+        recv(&mut rx).await,
+        SessionMessage::CorrectingStop { .. }
+    ));
+    recv(&mut io.calls).await.home();
+    let SessionMessage::DispatchReady { submission, .. } = recv(&mut rx).await else {
+        panic!("expected dispatch submission");
+    };
+    assert!(submission.final_text.llm_invoked && submission.final_text.corrected);
+    assert_eq!(submission.final_text.text, OUTPUT);
+    http.await.unwrap();
 }

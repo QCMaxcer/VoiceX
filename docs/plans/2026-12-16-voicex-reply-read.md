@@ -42,7 +42,7 @@
   - **占用判定**（任一成立即「忙」，不出队）：听写会话活动标志为真；录音热键已按下（从 `DictationTakesOver` 起，到该次听写/派发会话结束止，含派发提交后到回执处理完）；朗读槽被占用。忙转闲后需稳定 1 秒（固定值）再出队。忙时保留队首不丢弃。
   - **每条朗读会话的结束原因**分开处理：正常播完 → 读下一条；手动停止（Esc/朗读热键/托盘）→ 清队、不通知；录音抢占 → 只丢当前、不通知；启动被拒（槽位竞态）→ 放回队首等下次空闲；整理/概要/引擎失败 → 发一次第一句通知后读下一条。
   - 先占用可取消的朗读会话（悬浮窗显示准备中）再调整理/概要；会话被取消后晚到的结果直接丢弃。
-- `tts/controller.rs`：只加公共入口（文本直接朗读，不走 `stage_text` 的普通朗读整理/截断）和按会话回报结束原因，其余不动。支持边界：云端引擎按播放结束/出错回报；macOS 系统朗读（`say`）启动后异常退出只写日志，本期视为正常结束、不通知。
+- `tts/controller.rs`：只加公共入口（文本直接朗读，不走 `stage_text` 的普通朗读整理/截断）和按会话回报结束原因，其余不动。支持边界：云端引擎按播放结束/出错回报；macOS 系统朗读（`say` 与指定音色走的 AVSpeech，含 AVSpeech 异步启动看门狗超时）启动后的异常只写日志，本期视为正常结束、不通知，不改 `mac_system.rs` / `mac_say.rs`。
 - `lib.rs`：把 `TtsController` 交给派发服务（几行）。
 - 前端：`AiDispatchSettings.vue`、`stores/aiDispatch.ts` 把开关换成下拉；文案进 `zh-CN.ts` / `en-US.ts`。
 - 联动修改（仍绑旧布尔或 limit 的地方）：`session/handlers/asr.rs`、`session/handlers/hotkey.rs`、`ai_dispatch/session_tests.rs`、`src/stores/aiDispatch.spec.ts`。通知文案在 `ai_dispatch/notification.rs`。

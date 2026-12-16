@@ -10,6 +10,7 @@ use super::{BotTarget, DispatchStatus};
 const SHORT_TIMEOUT: Duration = Duration::from_secs(20);
 const TURN_TIMEOUT: Duration = Duration::from_secs(1800);
 const WAIT_SLICE: Duration = Duration::from_secs(600);
+const REPLY_WINDOW: usize = 100;
 
 pub(super) type Job<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -107,7 +108,6 @@ pub(super) struct Chat {
     pub uuid: uuid::Uuid,
 }
 
-#[derive(Debug, PartialEq, Eq)]
 pub(super) enum TurnResult {
     Reply(Option<String>),
     Timeout,
@@ -313,15 +313,16 @@ pub(super) async fn wait_for_reply(
         if output.code == Some(0)
             && payload.is_some_and(|p| p["status"] == "done" && p["outcome"] == "success")
         {
+            let limit = REPLY_WINDOW.to_string();
             let reply = executor
                 .run(
-                    args(&["agent", "read", &chat.id, "--limit", "20", "--json"]),
+                    args(&["agent", "read", &chat.id, "--limit", &limit, "--json"]),
                     Instant::now() + SHORT_TIMEOUT,
                 )
                 .await
                 .ok()
                 .filter(|output| output.code == Some(0))
-                .and_then(|output| bound_reply(result(&output)?, text));
+                .and_then(|output| bound_reply(result(&output)?, text).map(str::to_owned));
             return TurnResult::Reply(reply);
         }
         return TurnResult::Failed;
@@ -351,13 +352,16 @@ pub(super) async fn open(executor: &dyn Executor, id: &str, uuid: uuid::Uuid) {
     }
 }
 
-fn bound_reply(payload: &serde_json::Value, text: &str) -> Option<String> {
+fn bound_reply<'a>(payload: &'a serde_json::Value, text: &str) -> Option<&'a str> {
+    if payload["state"] != "done" {
+        return None;
+    }
     let entries = payload["entries"].as_array()?;
     let mut matched = false;
     let mut answer = None;
     for entry in entries
         .iter()
-        .skip(entries.len().saturating_sub(20))
+        .skip(entries.len().saturating_sub(REPLY_WINDOW))
         .filter(|entry| entry["kind"] == "message")
     {
         match entry["role"].as_str() {
@@ -377,7 +381,12 @@ fn bound_reply(payload: &serde_json::Value, text: &str) -> Option<String> {
             _ => {}
         }
     }
-    let answer = answer?.trim();
+    let answer = answer?;
+    (!answer.trim().is_empty()).then_some(answer)
+}
+
+pub(super) fn first_sentence(answer: &str) -> String {
+    let answer = answer.trim();
     // Keep punctuation; a paragraph break is a boundary even without punctuation.
     let mut chars = answer.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
@@ -388,10 +397,10 @@ fn bound_reply(payload: &serde_json::Value, text: &str) -> Option<String> {
             _ => continue,
         };
         if end > 0 {
-            return Some(answer[..end].trim_end().to_owned());
+            return answer[..end].trim_end().to_owned();
         }
     }
-    (!answer.is_empty()).then(|| answer.to_owned())
+    answer.to_owned()
 }
 
 #[cfg(test)]
@@ -400,7 +409,7 @@ mod tests {
     use serde_json::json;
 
     fn entries(items: &[(&str, &str)]) -> serde_json::Value {
-        json!({"entries": items.iter().map(|(role, text)| json!({"kind":"message","role":role,"text":text})).collect::<Vec<_>>()})
+        json!({"state":"done","entries": items.iter().map(|(role, text)| json!({"kind":"message","role":role,"text":text})).collect::<Vec<_>>()})
     }
 
     #[test]
@@ -425,12 +434,12 @@ mod tests {
                     ("assistant", "收到。下一句")
                 ]),
                 "X"
-            )
-            .as_deref(),
-            Some("收到。")
+            ),
+            Some("收到。下一句")
         );
+        assert_eq!(first_sentence(" 收到。下一句"), "收到。");
         let mut history = vec![("user", "X")];
-        history.extend([("assistant", "Progress"); 20]);
+        history.extend([("assistant", "Progress"); REPLY_WINDOW]);
         assert_eq!(bound_reply(&entries(&history), "X"), None);
         assert_eq!(
             bound_reply(
@@ -444,6 +453,54 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn binding_counts_tools_and_never_falls_back_to_a_progress_message() {
+        let mut read = entries(&[
+            ("user", "X"),
+            ("assistant", "Progress"),
+            ("assistant", "Final"),
+        ]);
+        let window = read["entries"].as_array_mut().unwrap();
+        window.splice(1..1, (0..REPLY_WINDOW - 3).map(|_| json!({"kind":"tool"})));
+        assert_eq!(bound_reply(&read, "X"), Some("Final"));
+        read["state"] = json!("working");
+        assert_eq!(bound_reply(&read, "X"), None);
+        read["state"] = json!("done");
+        read["entries"][REPLY_WINDOW - 1]["shortened"] = json!(true);
+        assert_eq!(bound_reply(&read, "X"), None);
+        read["entries"]
+            .as_array_mut()
+            .unwrap()
+            .insert(1, json!({"kind":"tool"}));
+        read["entries"][REPLY_WINDOW]["shortened"] = json!(false);
+        assert_eq!(
+            bound_reply(&read, "X"),
+            None,
+            "the user message is now outside the window"
+        );
+    }
+
+    #[test]
+    fn overlapping_dispatches_do_not_bind_the_other_reply() {
+        let read = entries(&[
+            ("user", "X"),
+            ("assistant", "A"),
+            ("user", "Y"),
+            ("assistant", "B"),
+        ]);
+        assert_eq!(bound_reply(&read, "X"), None);
+        assert_eq!(bound_reply(&read, "Y"), Some("B"));
+
+        // Accepted ambiguity: the only matching user message in the window is
+        // a later typed echo of the original, which fell outside the window.
+        let mut read = entries(&[("user", "X"), ("user", "X"), ("assistant", "Later")]);
+        read["entries"]
+            .as_array_mut()
+            .unwrap()
+            .splice(1..1, (0..REPLY_WINDOW - 2).map(|_| json!({"kind":"tool"})));
+        assert_eq!(bound_reply(&read, "X"), Some("Later"));
     }
 
     // Invoked as an inert executable by the argv test. It has no Orca code path.

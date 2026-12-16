@@ -3,6 +3,7 @@ import { acceptHMRUpdate, defineStore } from 'pinia'
 import { invoke } from '@tauri-apps/api/core'
 
 export type TapTrigger = 'double_tap' | 'triple_tap' | 'off'
+export type ReplyAction = 'off' | 'notify' | 'read'
 export type DispatchLoadStatus = 'idle' | 'loading' | 'ready' | 'error'
 
 export interface BotTarget {
@@ -14,7 +15,7 @@ export interface DispatchConfig {
   aiDispatchTrigger: TapTrigger
   translationTrigger: TapTrigger
   target: BotTarget | null
-  replyNotification: boolean
+  replyAction: ReplyAction
 }
 
 export type TriggerOption = {
@@ -38,7 +39,7 @@ export function defaultDispatchConfig(): DispatchConfig {
     aiDispatchTrigger: 'off',
     translationTrigger: 'double_tap',
     target: null,
-    replyNotification: false
+    replyAction: 'off'
   }
 }
 
@@ -47,7 +48,7 @@ function cloneConfig(config: DispatchConfig): DispatchConfig {
     aiDispatchTrigger: config.aiDispatchTrigger,
     translationTrigger: config.translationTrigger,
     target: config.target ? { uuid: config.target.uuid, name: config.target.name } : null,
-    replyNotification: Boolean(config.replyNotification)
+    replyAction: config.replyAction
   }
 }
 
@@ -88,7 +89,7 @@ export function buildBotTargetOptions(
   return options
 }
 
-export function isReplyNotifyDisabled(
+export function isReplyActionDisabled(
   config: DispatchConfig,
   canEdit: boolean
 ): boolean {
@@ -155,6 +156,7 @@ export const useAiDispatchStore = defineStore('aiDispatch', () => {
   const botsOffline = ref(false)
   const loadStatus = ref<DispatchLoadStatus>('idle')
   const saving = ref(false)
+  const migrationWriteFailed = ref(false)
 
   const canEdit = computed(() => loadStatus.value === 'ready' && !saving.value)
 
@@ -170,9 +172,10 @@ export const useAiDispatchStore = defineStore('aiDispatch', () => {
       if (requestId !== loadRequestId) return
     }
     try {
-      const remote = await invoke<DispatchConfig>('get_ai_dispatch_config')
+      const remote = await invoke<DispatchConfig & { migrationWriteFailed?: boolean }>('get_ai_dispatch_config')
       if (requestId !== loadRequestId) return
       config.value = cloneConfig(remote)
+      migrationWriteFailed.value = remote.migrationWriteFailed === true
       loadStatus.value = 'ready'
     } catch {
       if (requestId !== loadRequestId) return
@@ -209,6 +212,7 @@ export const useAiDispatchStore = defineStore('aiDispatch', () => {
       try {
         const persisted = await invoke<DispatchConfig>('save_ai_dispatch_config', { config: payload })
         config.value = cloneConfig(persisted)
+        migrationWriteFailed.value = false
       } finally {
         saving.value = false
         inFlightSave = null
@@ -233,9 +237,9 @@ export const useAiDispatchStore = defineStore('aiDispatch', () => {
     return save({ ...cloneConfig(config.value), target })
   }
 
-  function setReplyNotification(enabled: boolean): Promise<void> {
-    if (!canEdit.value) return Promise.resolve()
-    return save({ ...cloneConfig(config.value), replyNotification: enabled })
+  function setReplyAction(value: ReplyAction): Promise<void> {
+    if (isReplyActionDisabled(config.value, canEdit.value)) return Promise.resolve()
+    return save({ ...cloneConfig(config.value), replyAction: value })
   }
 
   return {
@@ -245,6 +249,7 @@ export const useAiDispatchStore = defineStore('aiDispatch', () => {
     botsOffline,
     loadStatus,
     saving,
+    migrationWriteFailed,
     canEdit,
     load,
     refreshBots,
@@ -252,7 +257,7 @@ export const useAiDispatchStore = defineStore('aiDispatch', () => {
     setTranslationTrigger,
     setAiDispatchTrigger,
     setTarget,
-    setReplyNotification
+    setReplyAction
   }
 })
 

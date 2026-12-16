@@ -1,12 +1,17 @@
 mod config;
 mod notification;
 mod orca;
+mod reply_read;
 
 #[cfg(test)]
 pub(crate) mod testing;
 
-pub use config::{BotTarget, DispatchConfig, TapTrigger};
 pub(crate) use config::ConfigFile;
+#[cfg(test)]
+pub use config::TapTrigger;
+pub use config::{BotTarget, DispatchConfig, ReplyAction};
+pub(crate) use reply_read::ReplyActivity;
+pub use reply_read::ReplyBusyGuard;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) enum OutputTarget {
@@ -14,18 +19,22 @@ pub(crate) enum OutputTarget {
     Cursor,
     AiDispatch {
         bot: BotTarget,
-        reply_notification: bool,
+        reply_action: ReplyAction,
     },
 }
 
 use futures_util::FutureExt;
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{atomic::AtomicBool, Arc},
+};
 use tauri::AppHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     services::history_service::HistoryWrite,
     state::{ProcessingIntent, RecordingStyle},
+    tts::TtsController,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,7 +91,7 @@ impl fmt::Debug for Submission {
 
 pub struct LookupResult {
     bot: BotTarget,
-    reply_notification: bool,
+    reply_action: ReplyAction,
     chat: Result<orca::Chat, DispatchStatus>,
 }
 
@@ -101,11 +110,15 @@ impl LookupResult {
         locale: String,
         history_write: HistoryWrite,
     ) -> impl std::future::Future<Output = DispatchReceipt> + Send + 'static {
+        let busy = service
+            .reader
+            .as_ref()
+            .map(reply_read::ReplyReader::reserve);
         let pending = self.chat.map(|chat| {
             let receipt = orca::start_send(service.executor.as_ref(), &chat, &text);
             (chat, receipt)
         });
-        let reply_notification = self.reply_notification;
+        let reply_action = self.reply_action;
         async move {
             let mut bot = self.bot.name;
             let mut destination = None;
@@ -113,8 +126,14 @@ impl LookupResult {
                 Ok((chat, receipt)) => match receipt.await {
                     Ok(request_id) => {
                         bot.clone_from(&chat.bot);
-                        if reply_notification {
-                            service.follow(chat, request_id, text.clone(), locale.clone());
+                        if reply_action != ReplyAction::Off {
+                            service.follow(
+                                chat,
+                                request_id,
+                                text.clone(),
+                                locale.clone(),
+                                reply_action,
+                            );
                         }
                         DispatchStatus::Sent
                     }
@@ -133,6 +152,7 @@ impl LookupResult {
                 service,
                 destination,
                 history_write,
+                _busy: busy,
             }
         }
     }
@@ -147,6 +167,7 @@ pub struct DispatchReceipt {
     service: DispatchService,
     destination: Option<orca::Chat>,
     history_write: HistoryWrite,
+    _busy: Option<ReplyBusyGuard>,
 }
 
 impl fmt::Debug for DispatchReceipt {
@@ -213,15 +234,32 @@ pub(crate) struct DispatchService {
     copy: Arc<CopyText>,
     notify: Arc<Notify>,
     shutdown: CancellationToken,
+    reader: Option<reply_read::ReplyReader>,
     #[cfg(test)]
     test_hud: Option<tokio::sync::mpsc::UnboundedSender<DispatchNotice>>,
 }
 
 impl DispatchService {
-    pub(crate) fn desktop(app: &AppHandle) -> tauri_plugin_notification::Result<Self> {
+    pub(crate) fn desktop(
+        app: &AppHandle,
+        tts: TtsController,
+        dictation: Arc<AtomicBool>,
+        activity: ReplyActivity,
+    ) -> tauri_plugin_notification::Result<Self> {
         let executor = Arc::new(orca::ProcessExecutor);
         let shutdown = CancellationToken::new();
-        let notify = notification::register(app, executor.clone(), shutdown.clone())?;
+        let notify: Arc<Notify> = Arc::new(notification::register(
+            app,
+            executor.clone(),
+            shutdown.clone(),
+        )?);
+        let reader = reply_read::ReplyReader::desktop(
+            tts,
+            dictation,
+            activity,
+            notify.clone(),
+            shutdown.clone(),
+        );
         Ok(Self {
             executor,
             copy: Arc::new(|text| {
@@ -234,8 +272,9 @@ impl DispatchService {
                     }
                 }
             }),
-            notify: Arc::new(notify),
+            notify,
             shutdown,
+            reader: Some(reader),
             #[cfg(test)]
             test_hud: None,
         })
@@ -245,11 +284,11 @@ impl DispatchService {
         self.shutdown.cancel();
     }
 
-    pub(crate) async fn lookup(&self, bot: BotTarget, reply_notification: bool) -> LookupResult {
+    pub(crate) async fn lookup(&self, bot: BotTarget, reply_action: ReplyAction) -> LookupResult {
         let chat = orca::lookup(self.executor.as_ref(), &bot).await;
         LookupResult {
             bot,
-            reply_notification,
+            reply_action,
             chat,
         }
     }
@@ -258,7 +297,14 @@ impl DispatchService {
         orca::list_bots(self.executor.as_ref()).await
     }
 
-    fn follow(&self, chat: orca::Chat, request_id: String, text: String, locale: String) {
+    fn follow(
+        &self,
+        chat: orca::Chat,
+        request_id: String,
+        text: String,
+        locale: String,
+        action: ReplyAction,
+    ) {
         let service = self.clone();
         tauri::async_runtime::spawn(async move {
             tokio::select! {
@@ -266,7 +312,21 @@ impl DispatchService {
                 _ = service.shutdown.cancelled() => {}
                 result = orca::wait_for_reply(service.executor.as_ref(), &chat, &request_id, &text) => {
                     if !service.shutdown.is_cancelled() {
-                        (service.notify)(&chat.bot, &locale, notification::Notice::Turn(result), Some(&chat));
+                        use notification::Notice;
+                        use orca::TurnResult;
+                        let notice = match result {
+                            TurnResult::Reply(Some(text)) if action == ReplyAction::Read => {
+                                if let Some(reader) = &service.reader {
+                                    reader.enqueue(chat, text, locale);
+                                    return;
+                                }
+                                Notice::Reply(Some(orca::first_sentence(&text)))
+                            }
+                            TurnResult::Reply(text) => Notice::Reply(text.as_deref().map(orca::first_sentence)),
+                            TurnResult::Timeout => Notice::ReplyTimeout,
+                            TurnResult::Failed => Notice::ReplyFailed,
+                        };
+                        (service.notify)(&chat.bot, &locale, notice, Some(&chat));
                     }
                 }
             }
@@ -277,8 +337,8 @@ impl DispatchService {
 #[tauri::command]
 pub fn get_ai_dispatch_config(
     config: tauri::State<'_, ConfigFile>,
-) -> Result<DispatchConfig, String> {
-    config.read().map_err(|err| {
+) -> Result<config::ConfigView, String> {
+    config.view().map_err(|err| {
         log::warn!("Cannot read ai-dispatch.json: {err}");
         "read_error".to_owned()
     })

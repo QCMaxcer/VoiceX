@@ -20,7 +20,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ai_dispatch::{DispatchService, OutputTarget},
+    ai_dispatch::{DispatchService, OutputTarget, ReplyActivity},
     services::{
         audio_manager::AudioManager, countdown_service::CountdownService, hud_service::HudService,
     },
@@ -119,6 +119,7 @@ impl AsrAudioBridge {
 pub struct SessionCoordinator {
     sender: UnboundedSender<SessionMessage>,
     active: Arc<AtomicBool>,
+    reply_activity: ReplyActivity,
 }
 
 impl SessionCoordinator {
@@ -131,17 +132,36 @@ impl SessionCoordinator {
             // Own the state inside the loop to avoid external locking.
             let mut state = AppState::new();
             while let Some(msg) = rx.recv().await {
-                // Reserve the HUD before starting capture, including while settings
-                // and the foreground application are being resolved.
-                if matches!(msg, SessionMessage::HotkeyPressed { .. }) {
-                    active_mirror.store(true, Ordering::SeqCst);
-                }
-                controller.handle_coordinated_message(&mut state, msg);
-                active_mirror.store(session_is_active(&state), Ordering::SeqCst);
+                Self::process(&controller, &mut state, &active_mirror, msg);
             }
         });
 
-        Self { sender: tx, active }
+        Self {
+            sender: tx,
+            active,
+            reply_activity: ReplyActivity::default(),
+        }
+    }
+
+    fn process(
+        controller: &SessionController,
+        state: &mut AppState,
+        active: &AtomicBool,
+        msg: SessionMessage,
+    ) {
+        let (msg, busy) = match msg {
+            SessionMessage::HookHotkeyPressed { at, busy } => {
+                (SessionMessage::HotkeyPressed { at }, Some(busy))
+            }
+            msg => (msg, None),
+        };
+        // Publish the coordinator's occupancy before dropping the Hook guard.
+        if matches!(msg, SessionMessage::HotkeyPressed { .. }) {
+            active.store(true, Ordering::SeqCst);
+        }
+        controller.handle_coordinated_message(state, msg);
+        active.store(session_is_active(state), Ordering::SeqCst);
+        drop(busy);
     }
 
     pub fn send(&self, msg: SessionMessage) {
@@ -151,6 +171,10 @@ impl SessionCoordinator {
     /// True through processing, input and terminal notices, until the HUD is released.
     pub fn activity_flag(&self) -> Arc<AtomicBool> {
         self.active.clone()
+    }
+
+    pub(crate) fn reply_activity(&self) -> ReplyActivity {
+        self.reply_activity.clone()
     }
 }
 
@@ -328,7 +352,9 @@ impl SessionController {
     /// Message dispatcher: update state inside the coordinator loop.
     fn handle_message(&self, state: &mut AppState, msg: SessionMessage) {
         match msg {
-            SessionMessage::HotkeyPressed { at } => self.on_hotkey_pressed_at(state, at),
+            SessionMessage::HotkeyPressed { at } | SessionMessage::HookHotkeyPressed { at, .. } => {
+                self.on_hotkey_pressed_at(state, at)
+            }
             SessionMessage::HotkeyReleased { at } => self.on_hotkey_released_at(state, at),
             SessionMessage::UpgradeHoldReached { generation } => {
                 if state.on_upgrade_hold(generation) {

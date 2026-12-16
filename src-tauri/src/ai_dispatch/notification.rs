@@ -3,10 +3,12 @@ use tauri::AppHandle;
 use tauri_plugin_notification::{ActionPerformed, NotificationExt, Result};
 use tokio_util::sync::CancellationToken;
 
-use super::orca::{self, Chat, Executor, TurnResult};
+use super::orca::{self, Chat, Executor};
 
 pub(super) enum Notice {
-    Turn(TurnResult),
+    Reply(Option<String>),
+    ReplyTimeout,
+    ReplyFailed,
     SendFailed,
     SendFailedPlain,
     SendUncertain,
@@ -77,13 +79,13 @@ pub(super) fn notification_body(locale: &str, notice: Notice) -> String {
         (Notice::SendFailedPlain, false) => "Not sent.",
         (Notice::SendUncertain, true) => "不确定发出去没有，去 Orca 看一下",
         (Notice::SendUncertain, false) => "Not sure it was sent. Check Orca.",
-        (Notice::Turn(TurnResult::Reply(Some(reply))), _) => return reply,
-        (Notice::Turn(TurnResult::Reply(None)), true) => "回完了，去 Orca 看",
-        (Notice::Turn(TurnResult::Reply(None)), false) => "Done. Check Orca for the reply.",
-        (Notice::Turn(TurnResult::Timeout), true) => "还在处理，结果去 Orca 看",
-        (Notice::Turn(TurnResult::Timeout), false) => "Still working. Check Orca for the result.",
-        (Notice::Turn(TurnResult::Failed), true) => "这次没回成功，去 Orca 看看",
-        (Notice::Turn(TurnResult::Failed), false) => "The reply didn't finish. Check Orca.",
+        (Notice::Reply(Some(first_sentence)), _) => return first_sentence,
+        (Notice::Reply(None), true) => "回完了，去 Orca 看",
+        (Notice::Reply(None), false) => "Done. Check Orca for the reply.",
+        (Notice::ReplyTimeout, true) => "还在处理，结果去 Orca 看",
+        (Notice::ReplyTimeout, false) => "Still working. Check Orca for the result.",
+        (Notice::ReplyFailed, true) => "这次没回成功，去 Orca 看看",
+        (Notice::ReplyFailed, false) => "The reply didn't finish. Check Orca.",
     }
     .to_owned()
 }

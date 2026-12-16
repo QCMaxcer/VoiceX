@@ -226,7 +226,14 @@ pub fn init_app(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         // The UI cache substitutes defaults for malformed settings. Inheritance must not.
         || storage::with_db(storage::read_settings_for_update).map(|s| s.translation_trigger_mode),
     )?);
-    app.manage(ai_dispatch::DispatchService::desktop(app.handle())?);
+    let session_coordinator = SessionCoordinator::new(session_controller.clone());
+    let tts_controller: tauri::State<'_, TtsController> = app.state();
+    app.manage(ai_dispatch::DispatchService::desktop(
+        app.handle(),
+        tts_controller.inner().clone(),
+        session_coordinator.activity_flag(),
+        session_coordinator.reply_activity(),
+    )?);
 
     let sync_v2_service: tauri::State<'_, sync_v2::engine::SyncV2Service> = app.state();
     sync_v2_service.init(app.handle(), app_data_dir.clone());
@@ -236,10 +243,8 @@ pub fn init_app(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     if !persisted_settings.enable_diagnostics {
         asr_debug_service.clear_soniox_debug_overrides_now()?;
     }
-    let session_coordinator = SessionCoordinator::new(session_controller.clone());
     session_controller.apply_settings(&persisted_settings);
 
-    let tts_controller: tauri::State<'_, TtsController> = app.state();
     tts_controller.init_with_handle(app.handle());
     // A read must not take the window during recognition, correction or input.
     tts_controller.attach_dictation_flag(session_coordinator.activity_flag());

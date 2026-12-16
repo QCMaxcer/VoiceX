@@ -31,6 +31,15 @@ pub struct BotTarget {
     pub name: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplyAction {
+    #[default]
+    Off,
+    Notify,
+    Read,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchConfig {
@@ -38,7 +47,7 @@ pub struct DispatchConfig {
     pub translation_trigger: TapTrigger,
     pub target: Option<BotTarget>,
     #[serde(default)]
-    pub reply_notification: bool,
+    pub reply_action: ReplyAction,
 }
 
 impl Default for DispatchConfig {
@@ -57,7 +66,7 @@ impl DispatchConfig {
                 TapTrigger::DoubleTap
             },
             target: None,
-            reply_notification: false,
+            reply_action: ReplyAction::Off,
         }
     }
 
@@ -85,7 +94,16 @@ impl DispatchConfig {
 pub(crate) struct ConfigFile {
     path: PathBuf,
     deferred_initialization: bool,
-    write_lock: Mutex<()>,
+    // Only populated if the startup migration could not be persisted.
+    unpersisted_migration: Mutex<Option<DispatchConfig>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigView {
+    #[serde(flatten)]
+    pub config: DispatchConfig,
+    pub migration_write_failed: bool,
 }
 
 impl ConfigFile {
@@ -93,10 +111,18 @@ impl ConfigFile {
         root: &Path,
         official: impl FnOnce() -> Result<String, crate::storage::StorageError>,
     ) -> io::Result<Self> {
+        Self::initialize_with_persist(root, official, persist_replace)
+    }
+
+    fn initialize_with_persist(
+        root: &Path,
+        official: impl FnOnce() -> Result<String, crate::storage::StorageError>,
+        persist_migration: impl FnOnce(tempfile::NamedTempFile, &Path) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let mut file = Self {
             path: root.join("ai-dispatch.json"),
             deferred_initialization: false,
-            write_lock: Mutex::new(()),
+            unpersisted_migration: Mutex::new(None),
         };
         if !file.path.try_exists()? {
             let trigger = match official() {
@@ -115,10 +141,59 @@ impl ConfigFile {
                 Err(e) => return Err(e.error),
             }
         }
+        // Invalid/unreadable files still go through the ordinary read-error path.
+        // Only recover from a failed write of a valid, migrated configuration.
+        if let Ok(Some(config)) = file.migration() {
+            if let Err(err) = file.write_with_persist(&config, persist_migration) {
+                log::warn!(
+                    "Could not persist ai-dispatch.json migration: {}",
+                    err.kind()
+                );
+                *file.unpersisted_migration.get_mut().unwrap() = Some(config);
+            }
+        }
         Ok(file)
     }
 
+    fn migration(&self) -> io::Result<Option<DispatchConfig>> {
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&self.path)?)?;
+        let has_action = json.get("replyAction").is_some();
+        let legacy = json.get("replyNotification");
+        if has_action && legacy.is_none() {
+            return Ok(None);
+        }
+        let legacy_enabled =
+            !has_action && legacy.and_then(serde_json::Value::as_bool) == Some(true);
+        let mut config: DispatchConfig = serde_json::from_value(json)?;
+        config.validate()?;
+        if legacy_enabled {
+            config.reply_action = ReplyAction::Notify;
+        }
+        Ok(Some(config))
+    }
+
     pub(crate) fn read(&self) -> io::Result<DispatchConfig> {
+        self.view().map(|view| view.config)
+    }
+
+    pub(crate) fn view(&self) -> io::Result<ConfigView> {
+        let migration = self
+            .unpersisted_migration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(config) = migration.as_ref() {
+            return Ok(ConfigView {
+                config: config.clone(),
+                migration_write_failed: true,
+            });
+        }
+        Ok(ConfigView {
+            config: self.read_file()?,
+            migration_write_failed: false,
+        })
+    }
+
+    fn read_file(&self) -> io::Result<DispatchConfig> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(err) if self.deferred_initialization && err.kind() == io::ErrorKind::NotFound => {
@@ -132,10 +207,13 @@ impl ConfigFile {
     }
 
     pub(crate) fn write(&self, config: &DispatchConfig) -> io::Result<()> {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.write_with_persist(config, |temp, path| {
-            temp.persist(path).map(|_| ()).map_err(|e| e.error)
-        })
+        let mut migration = self
+            .unpersisted_migration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.write_with_persist(config, persist_replace)?;
+        *migration = None;
+        Ok(())
     }
 
     pub(crate) fn save(&self, config: &DispatchConfig) -> Result<DispatchConfig, String> {
@@ -169,6 +247,10 @@ impl ConfigFile {
     }
 }
 
+fn persist_replace(temp: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    temp.persist(path).map(|_| ()).map_err(|e| e.error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,7 +281,7 @@ mod tests {
             ai_dispatch_trigger: TapTrigger::TripleTap,
             translation_trigger: TapTrigger::TripleTap,
             target: None,
-            reply_notification: false,
+            reply_action: ReplyAction::Off,
         };
         assert_eq!(
             file.write(&config).unwrap_err().kind(),
@@ -258,7 +340,7 @@ mod tests {
                 ai_dispatch_trigger: duplicate,
                 translation_trigger: duplicate,
                 target: None,
-                reply_notification: false,
+                reply_action: ReplyAction::Off,
             };
             assert_eq!(file.save(&invalid).unwrap_err(), "invalid_config");
             assert_eq!(
@@ -274,24 +356,89 @@ mod tests {
                 uuid: uuid::Uuid::from_u128(1),
                 name: "Helper".into(),
             }),
-            reply_notification: true,
+            reply_action: ReplyAction::Notify,
         };
         assert_eq!(file.save(&valid).unwrap(), valid);
         assert_eq!(file.read().unwrap(), valid);
     }
 
     #[test]
-    fn legacy_config_without_reply_notification_reads_as_false() {
+    fn startup_migrates_old_configs_once_without_changing_targets_or_triggers() {
+        for (old, expected) in [
+            ("", ReplyAction::Off),
+            (r#","replyNotification":false"#, ReplyAction::Off),
+            (r#","replyNotification":true"#, ReplyAction::Notify),
+            (
+                r#","replyNotification":true,"replyAction":"read""#,
+                ReplyAction::Read,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("ai-dispatch.json");
+            let uuid = uuid::Uuid::new_v4();
+            fs::write(
+                &path,
+                format!(r#"{{"aiDispatchTrigger":"double_tap","translationTrigger":"triple_tap","target":{{"uuid":"{uuid}","name":"Fixture"}}{old}}}"#),
+            ).unwrap();
+            let file = ConfigFile::initialize(root.path(), || panic!("must not replace triggers"))
+                .unwrap();
+            let config = file.read().unwrap();
+            assert_eq!(config.reply_action, expected);
+            assert_eq!(config.ai_dispatch_trigger, TapTrigger::DoubleTap);
+            assert_eq!(config.translation_trigger, TapTrigger::TripleTap);
+            assert_eq!(
+                config.target,
+                Some(BotTarget {
+                    uuid,
+                    name: "Fixture".to_owned()
+                })
+            );
+            let bytes = fs::read(&path).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(saved.get("replyNotification").is_none());
+            assert_eq!(
+                saved["replyAction"],
+                serde_json::to_value(expected).unwrap()
+            );
+            let restarted = ConfigFile::initialize_with_persist(
+                root.path(),
+                || panic!("must not reinitialize"),
+                |_, _| panic!("must not migrate again"),
+            )
+            .unwrap();
+            assert_eq!(restarted.read().unwrap(), config);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn failed_startup_migration_keeps_original_and_reports_failure_with_usable_config() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("ai-dispatch.json");
-        fs::write(
-            &path,
-            r#"{"aiDispatchTrigger":"double_tap","translationTrigger":"triple_tap","target":null}"#,
+        let original = br#"{"aiDispatchTrigger":"double_tap","translationTrigger":"triple_tap","target":null,"replyNotification":true}"#;
+        fs::write(&path, original).unwrap();
+        let file = ConfigFile::initialize_with_persist(
+            root.path(),
+            || panic!("existing config"),
+            |temp, target| {
+                assert_eq!(target, path);
+                assert_ne!(temp.path(), target);
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            },
         )
-        .unwrap();
-        let file = ConfigFile::initialize(root.path(), || Ok("off".into())).unwrap();
-        let config = file.read().unwrap();
-        assert!(!config.reply_notification);
+        .expect("migration replace failure must not prevent startup");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(file.read().unwrap().reply_action, ReplyAction::Notify);
+        let view = serde_json::to_value(file.view().unwrap()).unwrap();
+        assert_eq!(view["migrationWriteFailed"], true);
+        assert_eq!(view["replyAction"], "notify");
+        assert!(view.get("replyNotification").is_none());
+
+        let mut config = file.read().unwrap();
+        config.reply_action = ReplyAction::Read;
+        file.save(&config).unwrap();
+        assert_eq!(file.read().unwrap().reply_action, ReplyAction::Read);
+        assert!(!file.view().unwrap().migration_write_failed);
     }
 
     #[test]
@@ -303,7 +450,7 @@ mod tests {
             ai_dispatch_trigger: TapTrigger::TripleTap,
             translation_trigger: TapTrigger::DoubleTap,
             target: None,
-            reply_notification: false,
+            reply_action: ReplyAction::Off,
         };
 
         // Simulate atomic replace failure: original file must keep its previous contents.
@@ -322,7 +469,7 @@ mod tests {
         let broken = ConfigFile {
             path: root.path().join("missing-dir").join("ai-dispatch.json"),
             deferred_initialization: false,
-            write_lock: Mutex::new(()),
+            unpersisted_migration: Mutex::new(None),
         };
         assert_eq!(broken.save(&next).unwrap_err(), "write_error");
         assert!(!broken.path.exists());

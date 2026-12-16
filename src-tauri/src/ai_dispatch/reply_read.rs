@@ -1,0 +1,669 @@
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::{sleep, Instant},
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    commands::settings::AppSettings,
+    services::{hud_service::ReadingPhase, llm_service::build_llm_config_for_key},
+    tts::{
+        controller::ReplySpeechEnd,
+        llm_stage::{self, LlmStageError},
+        summary::Detail,
+        CancelToken, TtsController,
+    },
+    ui_locale::{resolve_ui_locale, LOCALE_ZH_CN},
+};
+
+use super::{notification::Notice, orca, Notify};
+
+const SHORT_LIMIT: usize = 400;
+const MAX_WAIT: Duration = Duration::from_secs(600);
+const IDLE_WAIT: Duration = Duration::from_secs(1);
+const POLL: Duration = Duration::from_millis(50);
+
+/// Counts key presses in transit and dispatch receipts in flight. A new turn
+/// owns its own guard, including when an old receipt arrives during that turn.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReplyActivity(Arc<Work>);
+
+#[derive(Debug, Default)]
+struct Work {
+    count: AtomicUsize,
+    revision: AtomicU64,
+}
+
+impl ReplyActivity {
+    pub(crate) fn reserve(&self) -> ReplyBusyGuard {
+        self.0.count.fetch_add(1, SeqCst);
+        self.0.revision.fetch_add(1, SeqCst);
+        ReplyBusyGuard {
+            activity: self.clone(),
+        }
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.0.count.load(SeqCst) != 0
+    }
+
+    fn revision(&self) -> u64 {
+        self.0.revision.load(SeqCst)
+    }
+}
+
+#[derive(Debug)]
+pub struct ReplyBusyGuard {
+    activity: ReplyActivity,
+}
+
+impl Drop for ReplyBusyGuard {
+    fn drop(&mut self) {
+        self.activity.0.count.fetch_sub(1, SeqCst);
+    }
+}
+
+struct Reply {
+    chat: orca::Chat,
+    text: Arc<str>,
+    locale: String,
+    arrived: Instant,
+    manual_revision: u64,
+}
+
+impl Reply {
+    fn notify(&self, notify: &Notify) {
+        notify(
+            &self.chat.bot,
+            &self.locale,
+            Notice::Reply(Some(orca::first_sentence(&self.text))),
+            Some(&self.chat),
+        );
+    }
+}
+
+trait Speech: Send + Sync {
+    // Slot busy, speech-start revision, manual-stop revision.
+    fn activity(&self) -> (bool, u64, u64);
+    fn start(
+        &self,
+        reply: &Reply,
+        may_claim: &dyn Fn() -> bool,
+    ) -> Result<oneshot::Receiver<ReplySpeechEnd>, ReplySpeechEnd>;
+}
+
+impl Speech for TtsController {
+    fn activity(&self) -> (bool, u64, u64) {
+        self.reply_speech_activity()
+    }
+
+    fn start(
+        &self,
+        reply: &Reply,
+        may_claim: &dyn Fn() -> bool,
+    ) -> Result<oneshot::Receiver<ReplySpeechEnd>, ReplySpeechEnd> {
+        let text = reply.text.clone();
+        self.speak_text(may_claim, move |settings, token, phase| {
+            prepare(&text, settings, token, phase)
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Stage {
+    Direct,
+    Clean,
+    Summary,
+}
+
+fn stage(text: &str) -> Stage {
+    if text.chars().take(SHORT_LIMIT + 1).count() > SHORT_LIMIT {
+        Stage::Summary
+    } else if TtsController::is_direct_text(text) && !has_spoken_formatting(text) {
+        Stage::Direct
+    } else {
+        Stage::Clean
+    }
+}
+
+// The shared prose check catches Markdown numeric lists. Also keep Chinese
+// ordered steps and inline markup it doesn't check on the cleanup path.
+fn has_spoken_formatting(text: &str) -> bool {
+    text.contains(['_', '~', '@'])
+        || text.lines().any(|line| {
+            line.trim().split_once('、').is_some_and(|(index, _)| {
+                !index.is_empty() && index.chars().all(|c| "一二三四五六七八九十".contains(c))
+            })
+        })
+}
+
+fn prepare(
+    text: &str,
+    settings: &mut AppSettings,
+    token: &CancelToken,
+    phase: &Mutex<ReadingPhase>,
+) -> Result<(String, i64), LlmStageError> {
+    let chinese = resolve_ui_locale(&settings.ui_language) == LOCALE_ZH_CN;
+    match stage(text) {
+        Stage::Direct => Ok((text.trim().to_owned(), 0)),
+        Stage::Clean => {
+            #[derive(serde::Deserialize)]
+            struct Prompt {
+                zh: String,
+                en: String,
+            }
+            #[derive(serde::Deserialize)]
+            struct Prompts {
+                #[serde(rename = "ttsPreprocess")]
+                preprocess: Prompt,
+            }
+            static PROMPTS: std::sync::LazyLock<Prompts> = std::sync::LazyLock::new(|| {
+                serde_json::from_str(include_str!("../../../src/shared/defaultPrompts.json"))
+                    .expect("bundled default prompts must be valid")
+            });
+            let prompt = if chinese {
+                &PROMPTS.preprocess.zh
+            } else {
+                &PROMPTS.preprocess.en
+            };
+            let steps = if chinese {
+                "已有顺序的操作步骤用口语表达序号，例如「第一步……第二步……」，保留原顺序和原文语言。"
+            } else {
+                "Speak the numbering of ordered instructions (for example, “Step one… Step two…”), preserving their order and original language."
+            };
+            let prompt = format!("{prompt}\n\n{steps}");
+            let config = build_llm_config_for_key(settings, &settings.tts_llm_provider_key);
+            let result = llm_stage::run_llm_stage(config, &prompt, text, token)?;
+            Ok((result, 1))
+        }
+        Stage::Summary => {
+            settings.tts_summary_prompt_template = None;
+            settings.tts_summary_detail = Detail::Brief;
+            let (script, calls) =
+                TtsController::generate_text_summary(settings, text, token, phase)?;
+            // tts.replyReadTail (spoken in Rust, not displayed in the settings UI).
+            let tail = if chinese {
+                "完整内容去 Orca 看。"
+            } else {
+                "Full reply is in Orca."
+            };
+            Ok((format!("{}\n{tail}", script.trim_end()), calls))
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ReplyReader {
+    incoming: mpsc::UnboundedSender<Reply>,
+    speech: Arc<dyn Speech>,
+    activity: ReplyActivity,
+}
+
+impl ReplyReader {
+    pub(super) fn desktop(
+        tts: TtsController,
+        dictation: Arc<AtomicBool>,
+        activity: ReplyActivity,
+        notify: Arc<Notify>,
+        shutdown: CancellationToken,
+    ) -> Self {
+        let (incoming, receiver) = mpsc::unbounded_channel();
+        let speech: Arc<dyn Speech> = Arc::new(tts);
+        tauri::async_runtime::spawn(run_queue(
+            receiver,
+            speech.clone(),
+            dictation,
+            activity.clone(),
+            notify,
+            shutdown,
+        ));
+        Self {
+            incoming,
+            speech,
+            activity,
+        }
+    }
+
+    pub(super) fn reserve(&self) -> ReplyBusyGuard {
+        self.activity.reserve()
+    }
+
+    pub(super) fn enqueue(&self, chat: orca::Chat, text: String, locale: String) {
+        let _ = self.incoming.send(Reply {
+            chat,
+            text: text.into(),
+            locale,
+            arrived: Instant::now(),
+            manual_revision: self.speech.activity().2,
+        });
+    }
+}
+
+async fn run_queue(
+    mut incoming: mpsc::UnboundedReceiver<Reply>,
+    speech: Arc<dyn Speech>,
+    dictation: Arc<AtomicBool>,
+    activity: ReplyActivity,
+    notify: Arc<Notify>,
+    shutdown: CancellationToken,
+) {
+    let mut waiting = VecDeque::<Reply>::new();
+    let mut running: Option<(Reply, oneshot::Receiver<ReplySpeechEnd>)> = None;
+    let mut idle_since = Some(Instant::now());
+    let (_, start_revision, _) = speech.activity();
+    let mut revision = (activity.revision(), start_revision);
+    let dictation_busy = || activity.is_busy() || dictation.load(SeqCst);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            end = async {
+                match running.as_mut() {
+                    Some((_, result)) => result.await.unwrap_or(ReplySpeechEnd::Failed),
+                    None => std::future::pending().await,
+                }
+            } => {
+                let (reply, _) = running.take().unwrap();
+                finish(end, reply, &mut waiting, notify.as_ref());
+                idle_since = None;
+            }
+            reply = incoming.recv() => match reply {
+                Some(reply) => waiting.push_back(reply),
+                None => return,
+            },
+            _ = sleep(POLL), if !waiting.is_empty() => {}
+        }
+
+        let now = Instant::now();
+        let (speech_busy, speech_revision, manual_revision) = speech.activity();
+        waiting.retain(|reply| {
+            if reply.manual_revision != manual_revision {
+                return false;
+            }
+            if now.duration_since(reply.arrived) >= MAX_WAIT {
+                reply.notify(notify.as_ref());
+                return false;
+            }
+            true
+        });
+
+        let current_revision = (activity.revision(), speech_revision);
+        let changed = revision != current_revision;
+        revision = current_revision;
+        if dictation_busy() || speech_busy || running.is_some() {
+            idle_since = None;
+            continue;
+        }
+        if changed {
+            idle_since = Some(now);
+        }
+
+        if now.duration_since(*idle_since.get_or_insert(now)) >= IDLE_WAIT {
+            if let Some(reply) = waiting.pop_front() {
+                match speech.start(&reply, &|| {
+                    !dictation_busy()
+                        && activity.revision() == revision.0
+                        && speech.activity().2 == reply.manual_revision
+                }) {
+                    Ok(result) => running = Some((reply, result)),
+                    Err(end) => finish(end, reply, &mut waiting, notify.as_ref()),
+                }
+                idle_since = None;
+            }
+        }
+    }
+}
+
+fn finish(end: ReplySpeechEnd, reply: Reply, waiting: &mut VecDeque<Reply>, notify: &Notify) {
+    match end {
+        ReplySpeechEnd::Finished | ReplySpeechEnd::Dictation => {}
+        ReplySpeechEnd::ManualStop => {
+            // A new reply can arrive after the stop but before its result is
+            // observed. The stop clears only the entries already waiting.
+            waiting.retain(|queued| queued.manual_revision != reply.manual_revision);
+        }
+        ReplySpeechEnd::Rejected => waiting.push_front(reply),
+        ReplySpeechEnd::Failed => reply.notify(notify),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_dispatch::{testing::TestIo, BotTarget, ReplyAction};
+    use serde_json::json;
+
+    struct FakeSpeech {
+        started: mpsc::UnboundedSender<Started>,
+        state: Arc<(AtomicBool, AtomicU64, AtomicU64)>,
+        reject: AtomicBool,
+    }
+
+    struct Started {
+        text: Arc<str>,
+        done: oneshot::Sender<ReplySpeechEnd>,
+        state: Arc<(AtomicBool, AtomicU64, AtomicU64)>,
+    }
+
+    impl Started {
+        fn end(self, end: ReplySpeechEnd) {
+            if end == ReplySpeechEnd::ManualStop {
+                self.state.2.fetch_add(1, SeqCst);
+            }
+            self.state.0.store(false, SeqCst);
+            self.done.send(end).unwrap();
+        }
+    }
+
+    impl Speech for FakeSpeech {
+        fn activity(&self) -> (bool, u64, u64) {
+            (
+                self.state.0.load(SeqCst),
+                self.state.1.load(SeqCst),
+                self.state.2.load(SeqCst),
+            )
+        }
+
+        fn start(
+            &self,
+            reply: &Reply,
+            may_claim: &dyn Fn() -> bool,
+        ) -> Result<oneshot::Receiver<ReplySpeechEnd>, ReplySpeechEnd> {
+            if self.reject.swap(false, SeqCst) || !may_claim() {
+                return Err(ReplySpeechEnd::Rejected);
+            }
+            assert!(!self.state.0.swap(true, SeqCst));
+            self.state.1.fetch_add(1, SeqCst);
+            let (done, result) = oneshot::channel();
+            self.started
+                .send(Started {
+                    text: reply.text.clone(),
+                    done,
+                    state: self.state.clone(),
+                })
+                .unwrap();
+            Ok(result)
+        }
+    }
+
+    struct Fixture {
+        reader: ReplyReader,
+        dictation: Arc<AtomicBool>,
+        speech: Arc<FakeSpeech>,
+        starts: mpsc::UnboundedReceiver<Started>,
+        notices: mpsc::UnboundedReceiver<String>,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let (incoming, receiver) = mpsc::unbounded_channel();
+            let (started, starts) = mpsc::unbounded_channel();
+            let (notice, notices) = mpsc::unbounded_channel();
+            let dictation = Arc::new(AtomicBool::new(false));
+            let speech = Arc::new(FakeSpeech {
+                started,
+                state: Arc::default(),
+                reject: AtomicBool::new(false),
+            });
+            let activity = ReplyActivity::default();
+            tokio::spawn(run_queue(
+                receiver,
+                speech.clone(),
+                dictation.clone(),
+                activity.clone(),
+                Arc::new(move |_, locale, n, _| {
+                    notice
+                        .send(super::super::notification::notification_body(locale, n))
+                        .unwrap();
+                }),
+                CancellationToken::new(),
+            ));
+            let reader = ReplyReader {
+                incoming,
+                speech: speech.clone(),
+                activity,
+            };
+            tokio::task::yield_now().await;
+            Self {
+                reader,
+                dictation,
+                speech,
+                starts,
+                notices,
+            }
+        }
+
+        fn enqueue(&self, text: &str) {
+            self.reader.enqueue(
+                orca::Chat {
+                    bot: "Fixture".into(),
+                    id: "fixture".into(),
+                    uuid: uuid::Uuid::nil(),
+                },
+                text.into(),
+                "en-US".into(),
+            );
+        }
+
+        fn expect_start(&mut self, text: &str) -> Started {
+            let start = self.starts.try_recv().expect("reply should start");
+            assert_eq!(&*start.text, text);
+            start
+        }
+    }
+
+    async fn tick(elapsed: Duration) {
+        tokio::task::yield_now().await;
+        tokio::time::advance(elapsed).await;
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test]
+    async fn unproven_read_turns_use_only_the_generic_notification() {
+        let f = Fixture::new().await;
+        let mut io = TestIo::new(false);
+        io.service.reader = Some(f.reader.clone());
+        for (state, shortened) in [("working", false), ("done", true)] {
+            io.service.follow(
+                orca::Chat {
+                    bot: "Fixture".into(),
+                    id: "fixture".into(),
+                    uuid: uuid::Uuid::nil(),
+                },
+                "fixture-request".into(),
+                "X".into(),
+                "en-US".into(),
+                ReplyAction::Read,
+            );
+            tokio::time::timeout(Duration::from_secs(5), async {
+                io.calls.recv().await.unwrap().respond(0, json!({
+                    "ok": true, "result": { "status": "done", "outcome": "success" }
+                }));
+                let read = io.calls.recv().await.unwrap();
+                assert_eq!(&read.args[0..5], &["agent", "read", "fixture", "--limit", "100"]);
+                read.respond(0, json!({
+                    "ok": true, "result": { "state": state, "entries": [
+                        {"kind":"message", "role":"user", "text":"X"},
+                        {"kind":"message", "role":"assistant", "text":"Progress."},
+                        {"kind":"message", "role":"assistant", "text":"Final.", "shortened":shortened}
+                    ]}
+                }));
+                assert_eq!(io.notices.recv().await.unwrap(), "Done. Check Orca for the reply.");
+                assert!(io.notices.try_recv().is_err());
+                assert!(!f.speech.state.0.load(SeqCst));
+            }).await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_commit_owns_the_guard_until_each_receipt_is_consumed() {
+        let mut f = Fixture::new().await;
+        let mut io = TestIo::new(false);
+        io.service.reader = Some(f.reader.clone());
+        let bot = BotTarget {
+            uuid: uuid::Uuid::new_v4(),
+            name: "Fixture".into(),
+        };
+        let lookup = || io.service.lookup(bot.clone(), ReplyAction::Off);
+        let (first, ()) = tokio::join!(lookup(), async {
+            io.calls.recv().await.unwrap().home();
+        });
+        let (second, ()) = tokio::join!(lookup(), async {
+            io.calls.recv().await.unwrap().home();
+        });
+        let commit = |lookup: crate::ai_dispatch::LookupResult| {
+            lookup.commit(
+                io.service.clone(),
+                "Expression".into(),
+                "en-US".into(),
+                Err("fixture".into()),
+            )
+        };
+        let older = commit(first);
+        let newer = commit(second);
+        f.enqueue("Queued reply.");
+        tick(IDLE_WAIT).await;
+        assert!(f.starts.try_recv().is_err());
+        io.calls.recv().await.unwrap().respond(
+            0,
+            json!({
+                "ok":true,"result":{"status":"accepted","receipt":{"requestId":"first"}}
+            }),
+        );
+        let old_receipt = older.await;
+        assert!(old_receipt.sent());
+        drop(old_receipt);
+        io.calls.recv().await.unwrap().respond(
+            0,
+            json!({
+                "ok":true,"result":{"status":"accepted","receipt":{"requestId":"second"}}
+            }),
+        );
+        let new_receipt = newer.await;
+        assert!(new_receipt.sent());
+        tick(IDLE_WAIT).await;
+        assert!(f.starts.try_recv().is_err());
+        drop(new_receipt);
+        tick(POLL).await;
+        tick(IDLE_WAIT).await;
+        f.expect_start("Queued reply.")
+            .end(ReplySpeechEnd::Finished);
+    }
+
+    #[test]
+    fn chooses_direct_cleanup_and_summary_at_the_original_length_boundary() {
+        assert_eq!(stage("This is ordinary prose."), Stage::Direct);
+        assert_eq!(stage("1. Open `file.txt`\n2. Read the file."), Stage::Clean);
+        assert_eq!(stage("一、打开。二、保存。"), Stage::Clean);
+        assert_eq!(stage("_plain_"), Stage::Clean);
+        assert_eq!(stage(&"字".repeat(400)), Stage::Clean);
+        assert_eq!(stage(&"字".repeat(401)), Stage::Summary);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_then_b_play_in_order_but_a_manual_stop_clears_b() {
+        for end in [ReplySpeechEnd::Finished, ReplySpeechEnd::ManualStop] {
+            let mut f = Fixture::new().await;
+            f.enqueue("Reply A.");
+            f.enqueue("Reply B.");
+            tick(IDLE_WAIT).await;
+            f.expect_start("Reply A.").end(end);
+            tick(IDLE_WAIT).await;
+            if end == ReplySpeechEnd::Finished {
+                f.expect_start("Reply B.").end(ReplySpeechEnd::Finished);
+            } else {
+                assert!(f.starts.try_recv().is_err());
+            }
+            assert!(f.notices.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn physical_press_reserves_an_idle_slot_before_the_coordinator_and_receipts_overlap() {
+        let mut f = Fixture::new().await;
+        tick(IDLE_WAIT).await;
+        let physical = f.reader.reserve();
+        f.enqueue("Reply A.");
+        tick(POLL).await;
+        assert!(f.starts.try_recv().is_err());
+        f.dictation.store(true, SeqCst);
+        drop(physical);
+        let old = f.reader.reserve();
+        f.dictation.store(false, SeqCst); // first dispatch reset; receipt still in flight
+        tick(IDLE_WAIT).await;
+        assert!(f.starts.try_recv().is_err());
+        let newer = f.reader.reserve(); // second dispatch committed
+        drop(old);
+        tick(IDLE_WAIT).await;
+        assert!(f.starts.try_recv().is_err());
+        drop(newer);
+        tick(POLL).await; // observe idle
+        tick(IDLE_WAIT - POLL).await;
+        assert!(f.starts.try_recv().is_err());
+        tick(POLL).await;
+        f.expect_start("Reply A.").end(ReplySpeechEnd::Finished);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dictation_drops_only_the_current_reply_without_notification() {
+        let mut f = Fixture::new().await;
+        f.enqueue("Reply A.");
+        f.enqueue("Reply B.");
+        tick(IDLE_WAIT).await;
+        let a = f.expect_start("Reply A.");
+        let pressed = f.reader.reserve();
+        a.end(ReplySpeechEnd::Dictation);
+        tick(IDLE_WAIT).await;
+        assert!(f.starts.try_recv().is_err());
+        assert!(f.notices.try_recv().is_err());
+        drop(pressed);
+        tick(POLL).await;
+        tick(IDLE_WAIT).await;
+        f.expect_start("Reply B.").end(ReplySpeechEnd::Finished);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replies_expire_independently_while_busy() {
+        let mut f = Fixture::new().await;
+        f.dictation.store(true, SeqCst);
+        f.enqueue("Reply A. More.");
+        tick(MAX_WAIT / 2).await;
+        f.enqueue("Reply B. More.");
+        tick(MAX_WAIT / 2).await;
+        assert_eq!(f.notices.try_recv().unwrap(), "Reply A.");
+        assert!(f.notices.try_recv().is_err());
+        tick(MAX_WAIT / 2).await;
+        assert_eq!(f.notices.try_recv().unwrap(), "Reply B.");
+        assert!(f.starts.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejection_requeues_at_head_and_failures_notify_each_reply_once() {
+        let mut f = Fixture::new().await;
+        f.speech.reject.store(true, SeqCst);
+        f.enqueue("Reply A. More.");
+        f.enqueue("Reply B. More.");
+        tick(IDLE_WAIT).await;
+        assert!(f.starts.try_recv().is_err());
+        tick(POLL).await;
+        tick(IDLE_WAIT).await;
+        f.expect_start("Reply A. More.").end(ReplySpeechEnd::Failed);
+        tick(IDLE_WAIT).await;
+        assert_eq!(f.notices.try_recv().unwrap(), "Reply A.");
+        f.expect_start("Reply B. More.").end(ReplySpeechEnd::Failed);
+        tick(IDLE_WAIT).await;
+        assert_eq!(f.notices.try_recv().unwrap(), "Reply B.");
+        assert!(f.notices.try_recv().is_err());
+        assert!(f.starts.try_recv().is_err());
+    }
+}

@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue'
-import { NSelect, NSwitch, useMessage } from 'naive-ui'
+import { computed, onMounted, watch } from 'vue'
+import { NSelect, useMessage } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import SettingRow from './SettingRow.vue'
 import {
   buildBotTargetOptions,
   buildTriggerOptions,
-  isReplyNotifyDisabled,
+  isReplyActionDisabled,
   useAiDispatchStore,
+  type ReplyAction,
   type TapTrigger
 } from '../../stores/aiDispatch'
 
@@ -23,9 +24,14 @@ const triggerDisabled = computed(() => !aiDispatchStore.canEdit)
 const targetDisabled = computed(
   () => !aiDispatchStore.canEdit || aiDispatchStore.config.aiDispatchTrigger === 'off'
 )
-const replyNotifyDisabled = computed(() =>
-  isReplyNotifyDisabled(aiDispatchStore.config, aiDispatchStore.canEdit)
+const replyActionDisabled = computed(() =>
+  isReplyActionDisabled(aiDispatchStore.config, aiDispatchStore.canEdit)
 )
+const replyActionOptions = computed(() => [
+  { value: 'off', label: t('input.replyActionOff') },
+  { value: 'notify', label: t('input.replyActionNotify') },
+  { value: 'read', label: t('input.replyActionRead') }
+])
 
 const selectedTargetUuid = computed(() => aiDispatchStore.config.target?.uuid ?? null)
 
@@ -33,11 +39,19 @@ const botTargetOptions = computed(() =>
   buildBotTargetOptions(aiDispatchStore.bots, aiDispatchStore.config.target)
 )
 
+function showSaveFailure() {
+  message.error(t('postEdit.saveFailed', { reason: t('input.aiDispatchWriteError') }))
+}
+
+watch(() => aiDispatchStore.migrationWriteFailed, failed => {
+  if (failed) showSaveFailure()
+}, { immediate: true })
+
 async function onAiDispatchTriggerChange(value: TapTrigger) {
   try {
     await aiDispatchStore.setAiDispatchTrigger(value)
   } catch {
-    message.error(t('postEdit.saveFailed', { reason: t('input.aiDispatchWriteError') }))
+    showSaveFailure()
   }
 }
 
@@ -49,15 +63,15 @@ async function onTargetChange(uuid: string | null) {
   try {
     await aiDispatchStore.setTarget(nextTarget ? { uuid: nextTarget.uuid, name: nextTarget.name } : null)
   } catch {
-    message.error(t('postEdit.saveFailed', { reason: t('input.aiDispatchWriteError') }))
+    showSaveFailure()
   }
 }
 
-async function onReplyNotifyChange(value: boolean) {
+async function onReplyActionChange(value: ReplyAction) {
   try {
-    await aiDispatchStore.setReplyNotification(value)
+    await aiDispatchStore.setReplyAction(value)
   } catch {
-    message.error(t('postEdit.saveFailed', { reason: t('input.aiDispatchWriteError') }))
+    showSaveFailure()
   }
 }
 
@@ -95,11 +109,13 @@ onMounted(() => {
     />
   </SettingRow>
 
-  <SettingRow :label="t('input.aiDispatchReplyNotify')" :disabled="replyNotifyDisabled">
-    <NSwitch
-      :value="aiDispatchStore.config.replyNotification"
-      :disabled="replyNotifyDisabled"
-      @update:value="onReplyNotifyChange"
+  <SettingRow :label="t('input.aiDispatchReplyAction')" :disabled="replyActionDisabled">
+    <NSelect
+      :value="aiDispatchStore.config.replyAction"
+      :options="replyActionOptions"
+      :disabled="replyActionDisabled"
+      size="small"
+      @update:value="onReplyActionChange"
     />
   </SettingRow>
 </template>

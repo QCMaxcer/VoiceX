@@ -84,6 +84,7 @@ impl TestIo {
             }),
             test_hud: Some(show),
             shutdown: CancellationToken::new(),
+            reader: None,
         };
         Self {
             service,

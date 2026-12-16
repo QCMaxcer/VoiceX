@@ -71,6 +71,10 @@ pub enum CancelReason {
 #[derive(Debug)]
 pub enum SessionMessage {
     HotkeyPressed { at: std::time::Instant },
+    HookHotkeyPressed {
+        at: std::time::Instant,
+        busy: crate::ai_dispatch::ReplyBusyGuard,
+    },
     HotkeyReleased { at: std::time::Instant },
     UpgradeHoldReached { generation: u64 },
     HoldThresholdReached {

@@ -29,7 +29,11 @@ use recording::{HotkeyError, Recorder};
 #[derive(Debug)]
 enum HookEvent {
     RecordComplete(u64, HotkeyConfiguration),
-    Pressed(HotkeyConfiguration, Instant),
+    Pressed(
+        HotkeyConfiguration,
+        Instant,
+        Option<crate::ai_dispatch::ReplyBusyGuard>,
+    ),
     Released(HotkeyConfiguration, Instant),
     EscapePressed,
     /// Selected-text reading hotkey. There is still exactly one system-level
@@ -416,6 +420,7 @@ impl HotkeyManager {
         let recorder = self.recorder.clone();
         let swallow_escape = self.swallow_escape.clone();
         let session_handler = session.clone();
+        let reply_activity = session.as_ref().map(SessionCoordinator::reply_activity);
         let listener_active = self.listener_active.clone();
         let tts_active = tts.as_ref().map(|controller| controller.active_handle());
         // Events the hook passed through because they arrived while the
@@ -451,9 +456,9 @@ impl HotkeyManager {
                 while let Ok(event) = hook_rx.recv() {
                     match event {
                         HookEvent::RecordComplete(id, cfg) => worker_recorder.complete(id, cfg),
-                        HookEvent::Pressed(cfg, at) => {
-                            if let Some(handler) = worker_session.as_ref() {
-                                handler.send(SessionMessage::HotkeyPressed { at });
+                        HookEvent::Pressed(cfg, at, busy) => {
+                            if let (Some(handler), Some(busy)) = (worker_session.as_ref(), busy) {
+                                handler.send(SessionMessage::HookHotkeyPressed { at, busy });
                             }
                             let _ = worker_app.emit("hotkey:pressed", cfg.display_string());
                         }
@@ -758,6 +763,8 @@ impl HotkeyManager {
                                 *last_active_config.borrow_mut() = Some(cfg.clone());
                                 if !*active_hotkey_pressed.borrow() {
                                     *active_hotkey_pressed.borrow_mut() = true;
+                                    let busy =
+                                        reply_activity.as_ref().map(|activity| activity.reserve());
                                     // The swallowed main key would otherwise
                                     // leave a bare Win tap (Start menu, which
                                     // the transcript is then pasted into) or a
@@ -775,7 +782,7 @@ impl HotkeyManager {
                                     {
                                         let _ = hook_tx.send(HookEvent::DictationTakesOver);
                                     }
-                                    let _ = hook_tx.send(HookEvent::Pressed(cfg, at));
+                                    let _ = hook_tx.send(HookEvent::Pressed(cfg, at, busy));
                                 }
                                 suppress = true;
                             } else if recording == 0 {

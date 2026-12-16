@@ -156,20 +156,32 @@ impl ConfigFile {
     }
 
     fn migration(&self) -> io::Result<Option<DispatchConfig>> {
-        let json: serde_json::Value = serde_json::from_slice(&fs::read(&self.path)?)?;
-        let has_action = json.get("replyAction").is_some();
-        let legacy = json.get("replyNotification");
-        if has_action && legacy.is_none() {
-            return Ok(None);
-        }
-        let legacy_enabled =
-            !has_action && legacy.and_then(serde_json::Value::as_bool) == Some(true);
-        let mut config: DispatchConfig = serde_json::from_value(json)?;
+        let (config, legacy) = Self::decode(&fs::read(&self.path)?)?;
+        Ok(legacy.map(|action| DispatchConfig {
+            reply_action: action,
+            ..config
+        }))
+    }
+
+    fn decode(bytes: &[u8]) -> io::Result<(DispatchConfig, Option<ReplyAction>)> {
+        let json: serde_json::Value = serde_json::from_slice(bytes)?;
+        let legacy = if json.get("replyAction").is_some() {
+            None
+        } else {
+            Some(match json.get("replyNotification") {
+                None | Some(serde_json::Value::Bool(false)) => ReplyAction::Off,
+                Some(serde_json::Value::Bool(true)) => ReplyAction::Notify,
+                Some(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "replyNotification must be a boolean in ai-dispatch.json",
+                    ));
+                }
+            })
+        };
+        let config: DispatchConfig = serde_json::from_value(json)?;
         config.validate()?;
-        if legacy_enabled {
-            config.reply_action = ReplyAction::Notify;
-        }
-        Ok(Some(config))
+        Ok((config, legacy))
     }
 
     pub(crate) fn read(&self) -> io::Result<DispatchConfig> {
@@ -201,9 +213,7 @@ impl ConfigFile {
             }
             Err(err) => return Err(err),
         };
-        let config: DispatchConfig = serde_json::from_slice(&bytes)?;
-        config.validate()?;
-        Ok(config)
+        Self::decode(&bytes).map(|(config, _)| config)
     }
 
     pub(crate) fn write(&self, config: &DispatchConfig) -> io::Result<()> {
@@ -306,9 +316,8 @@ mod tests {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE user_config (key TEXT PRIMARY KEY, value TEXT)")
             .unwrap();
-        let read_official = || {
-            crate::storage::read_settings_for_update(&db).map(|s| s.translation_trigger_mode)
-        };
+        let read_official =
+            || crate::storage::read_settings_for_update(&db).map(|s| s.translation_trigger_mode);
         assert_eq!(read_official().unwrap(), "double_tap");
         crate::storage::set_user_config_value_in(&db, "app_settings", "{").unwrap();
 
@@ -368,10 +377,6 @@ mod tests {
             ("", ReplyAction::Off),
             (r#","replyNotification":false"#, ReplyAction::Off),
             (r#","replyNotification":true"#, ReplyAction::Notify),
-            (
-                r#","replyNotification":true,"replyAction":"read""#,
-                ReplyAction::Read,
-            ),
         ] {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("ai-dispatch.json");
@@ -408,6 +413,58 @@ mod tests {
             .unwrap();
             assert_eq!(restarted.read().unwrap(), config);
             assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn malformed_legacy_values_keep_app_startup_and_fail_the_config_command() {
+        use tauri::Manager;
+
+        for legacy in [r#""true""#, "null", "1"] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("ai-dispatch.json");
+            let original = format!(
+                r#"{{"aiDispatchTrigger":"double_tap","translationTrigger":"triple_tap","target":null,"replyNotification":{legacy}}}"#
+            );
+            fs::write(&path, &original).unwrap();
+            let file = ConfigFile::initialize(root.path(), || panic!("existing config"))
+                .expect("invalid legacy config must not abort app startup");
+            assert_eq!(file.read().unwrap_err().kind(), io::ErrorKind::InvalidData);
+            let app = tauri::test::mock_builder()
+                .manage(file)
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            assert_eq!(
+                crate::ai_dispatch::get_ai_dispatch_config(app.state())
+                    .err()
+                    .as_deref(),
+                Some("read_error")
+            );
+            assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_new_action_ignores_any_legacy_value_without_rewriting() {
+        for legacy in ["true", r#""true""#, "null", "1"] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("ai-dispatch.json");
+            let original = format!(
+                r#"{{"aiDispatchTrigger":"double_tap","translationTrigger":"triple_tap","target":null,"replyAction":"read","replyNotification":{legacy}}}"#
+            );
+            fs::write(&path, &original).unwrap();
+            let file = ConfigFile::initialize_with_persist(
+                root.path(),
+                || panic!("existing config"),
+                |_, _| panic!("a new reply action must not trigger migration"),
+            )
+            .unwrap();
+            assert_eq!(file.read().unwrap().reply_action, ReplyAction::Read);
+            assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+            file.save(&file.read().unwrap()).unwrap();
+            assert!(!fs::read_to_string(&path)
+                .unwrap()
+                .contains("replyNotification"));
         }
     }
 

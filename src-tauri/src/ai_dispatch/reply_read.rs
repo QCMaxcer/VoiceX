@@ -18,11 +18,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     commands::settings::AppSettings,
-    services::{hud_service::ReadingPhase, llm_service::build_llm_config_for_key},
+    services::hud_service::ReadingPhase,
     tts::{
         controller::ReplySpeechEnd,
         llm_stage::{self, LlmStageError},
-        summary::Detail,
+        summary::{strict_reading_llm_config, Detail},
         CancelToken, TtsController,
     },
     ui_locale::{resolve_ui_locale, LOCALE_ZH_CN},
@@ -61,17 +61,20 @@ static SPOKEN_REFERENCES: LazyLock<Regex> = LazyLock::new(|| {
     let url_char = r"[A-Za-z0-9_~:/?\x23@!$&*+,;=.%+-]";
     Regex::new(&format!(
         r"(?x)
-        (?P<link>(?i:https?://|file://)(?:\[[0-9A-Fa-f:.]+\]{url_char}*|{url_char}+))
-        | (?P<windows> (?:[A-Za-z]:\\(?:{windows_dir}\\)*(?:{windows_last})?)
+        (?P<link>(?i:https?://|file://)(?:\[[0-9A-Fa-f:.]+\]{url_char}*|{url_char}+)
+                  | (?-u:\b)(?i:www\.)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+{url_char}*)
+        | (?P<windows> (?:(?:[A-Za-z]:|\.\.?|%[A-Za-z_][A-Za-z0-9_]*%)\\(?:{windows_dir}\\)*(?:{windows_last})?)
                       | (?:\\\\{component}\\(?:{windows_dir}\\)*{windows_last}\\?)
                       | (?:[A-Za-z]:/(?:{windows_dir}/)*(?:{windows_last})?) )
-        | (?P<unix> (?: (?:~|\.\.?)?/{component} | {ascii} ) (?:/{component})* /{last}/? )"
+        | (?: (?:~|\.\.?)/ (?:{component}/)* {last}/? )
+        | (?: /{component} (?:/{component})* /{last}/? )
+        | (?P<relative> {ascii} (?:/{component})* /{last}/? )"
     ))
     .expect("built-in reply reference pattern")
 });
 
 fn mask_references(text: &str, chinese: bool) -> Cow<'_, str> {
-    if !text.contains(['/', '\\', '`']) {
+    if !text.contains(['/', '\\', '`']) && !has_www(text) {
         return Cow::Borrowed(text);
     }
     let (path_word, link_word) = if chinese {
@@ -101,13 +104,18 @@ fn mask_references(text: &str, chinese: bool) -> Cow<'_, str> {
     let replaced = SPOKEN_REFERENCES.replace_all(&quoted_paths, |matched: &Captures<'_>| {
         let token = &matched[0];
         let bare = token.trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        if matched.name("unix").is_some()
-            && (bare.eq_ignore_ascii_case("and/or")
-                || bare
-                    .split('/')
-                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
-        {
-            return token.to_owned();
+        if matched.name("relative").is_some() {
+            let path = bare.trim_end_matches('/');
+            if let Some((first, last)) = path.split_once('/') {
+                let has_extension = |name: &str| {
+                    name.rsplit_once('.').is_some_and(|(stem, ext)| {
+                        !stem.is_empty() && !ext.is_empty() && ext.chars().any(char::is_alphabetic)
+                    })
+                };
+                if !last.contains('/') && !has_extension(first) && !has_extension(last) {
+                    return token.to_owned();
+                }
+            }
         }
         let word = if matched.name("link").is_some() {
             link_word
@@ -127,7 +135,7 @@ fn mask_references(text: &str, chinese: bool) -> Cow<'_, str> {
 
 fn is_delimited_path_with_spaces(text: &str) -> bool {
     static PATH: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"^(?:[A-Za-z]:\\[^/:*?"<>|]+|\\\\[^\\/:*?"<>|]+\\[^/:*?"<>|]+|(?:~|\.\.?)?/(?:[^/:"<>|]+/)+[^/:"<>|]+)$"#)
+        Regex::new(r#"^(?:(?:[A-Za-z]:|\.\.?|%[A-Za-z_][A-Za-z0-9_]*%)\\[^/:*?"<>|]+|\\\\[^\\/:*?"<>|]+\\[^/:*?"<>|]+|(?:~|\.\.?)/(?:[^/:"<>|]+/)*[^/:"<>|]+|/(?:[^/:"<>|]+/)+[^/:"<>|]+)$"#)
             .unwrap()
     });
     text.contains(' ') && PATH.is_match(text)
@@ -242,11 +250,18 @@ fn stage(text: &str) -> Stage {
 // ordered steps and inline markup it doesn't check on the cleanup path.
 fn has_spoken_formatting(text: &str) -> bool {
     text.contains(['_', '~', '@'])
+        || has_www(text)
         || text.lines().any(|line| {
             line.trim().split_once('、').is_some_and(|(index, _)| {
                 !index.is_empty() && index.chars().all(|c| "一二三四五六七八九十".contains(c))
             })
         })
+}
+
+fn has_www(text: &str) -> bool {
+    text.as_bytes()
+        .windows(4)
+        .any(|part| part.eq_ignore_ascii_case(b"www."))
 }
 
 fn prepare(
@@ -255,10 +270,17 @@ fn prepare(
     token: &CancelToken,
     phase: &Mutex<ReadingPhase>,
 ) -> Result<(String, i64), LlmStageError> {
-    prepare_with_cleanup(text, settings, token, phase, llm_stage::run_llm_stage)
+    prepare_with_models(
+        text,
+        settings,
+        token,
+        phase,
+        llm_stage::run_llm_stage,
+        TtsController::generate_text_summary,
+    )
 }
 
-fn prepare_with_cleanup(
+fn prepare_with_models(
     text: &str,
     settings: &mut AppSettings,
     token: &CancelToken,
@@ -269,6 +291,12 @@ fn prepare_with_cleanup(
         &str,
         &CancelToken,
     ) -> Result<String, LlmStageError>,
+    summarize: impl FnOnce(
+        &AppSettings,
+        &str,
+        &CancelToken,
+        &Mutex<ReadingPhase>,
+    ) -> Result<(String, i64), LlmStageError>,
 ) -> Result<(String, i64), LlmStageError> {
     let chinese = resolve_ui_locale(&settings.ui_language) == LOCALE_ZH_CN;
     match stage(text) {
@@ -308,22 +336,22 @@ fn prepare_with_cleanup(
                  “Open the configuration file”. If the purpose is unclear, say “{path_word}” or “{link_word}”. Do not leave the original string in the script.")
             };
             let prompt = format!("{prompt}\n\n{reply_instructions}");
-            let config = build_llm_config_for_key(settings, &settings.tts_llm_provider_key);
+            let config = strict_reading_llm_config(settings).ok_or(LlmStageError::NotConfigured)?;
             let result = cleanup(config, &prompt, text, token)?;
             Ok((mask_references(&result, chinese).into_owned(), 1))
         }
         Stage::Summary => {
             settings.tts_summary_prompt_template = None;
             settings.tts_summary_detail = Detail::Brief;
-            let (script, calls) =
-                TtsController::generate_text_summary(settings, text, token, phase)?;
+            let (script, calls) = summarize(settings, text, token, phase)?;
+            let script = mask_references(script.trim_end(), chinese);
             // tts.replyReadTail (spoken in Rust, not displayed in the settings UI).
             let tail = if chinese {
                 "完整内容去 Orca 看。"
             } else {
                 "Full reply is in Orca."
             };
-            Ok((format!("{}\n{tail}", script.trim_end()), calls))
+            Ok((format!("{script}\n{tail}"), calls))
         }
     }
 }
@@ -438,9 +466,11 @@ async fn run_queue(
         if now.duration_since(*idle_since.get_or_insert(now)) >= IDLE_WAIT {
             if let Some(reply) = waiting.pop_front() {
                 match speech.start(&reply, &|| {
+                    let (_, start_revision, manual_revision) = speech.activity();
                     !dictation_busy()
                         && activity.revision() == revision.0
-                        && speech.activity().2 == reply.manual_revision
+                        && start_revision == speech_revision
+                        && manual_revision == reply.manual_revision
                 }) {
                     Ok(result) => running = Some((reply, result)),
                     Err(end) => finish(end, reply, &mut waiting, notify.as_ref()),
@@ -474,6 +504,9 @@ mod tests {
         started: mpsc::UnboundedSender<Started>,
         state: Arc<(AtomicBool, AtomicU64, AtomicU64)>,
         reject: AtomicBool,
+        brief_claim: AtomicBool,
+        model_settings: Option<AppSettings>,
+        model_calls: AtomicUsize,
     }
 
     struct Started {
@@ -506,8 +539,30 @@ mod tests {
             reply: &Reply,
             may_claim: &dyn Fn() -> bool,
         ) -> Result<oneshot::Receiver<ReplySpeechEnd>, ReplySpeechEnd> {
+            if self.brief_claim.swap(false, SeqCst) {
+                // Preview claims the slot and fails before the occupancy
+                // callback runs, all within a single clock tick.
+                assert!(!self.state.0.swap(true, SeqCst));
+                self.state.1.fetch_add(1, SeqCst);
+                self.state.0.store(false, SeqCst);
+            }
             if self.reject.swap(false, SeqCst) || !may_claim() {
                 return Err(ReplySpeechEnd::Rejected);
+            }
+            if let Some(mut settings) = self.model_settings.clone() {
+                let token = crate::tts::SessionSlot::default().claim();
+                prepare_with_models(
+                    &reply.text,
+                    &mut settings,
+                    &token,
+                    &Mutex::new(ReadingPhase::Preparing),
+                    |_, _, text, _| {
+                        self.model_calls.fetch_add(1, SeqCst);
+                        Ok(text.to_owned())
+                    },
+                    |_, _, _, _| panic!("short reply must not invoke summarization"),
+                )
+                .map_err(|_| ReplySpeechEnd::Failed)?;
             }
             assert!(!self.state.0.swap(true, SeqCst));
             self.state.1.fetch_add(1, SeqCst);
@@ -533,6 +588,10 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Self {
+            Self::with_model_settings(None).await
+        }
+
+        async fn with_model_settings(model_settings: Option<AppSettings>) -> Self {
             let (incoming, receiver) = mpsc::unbounded_channel();
             let (started, starts) = mpsc::unbounded_channel();
             let (notice, notices) = mpsc::unbounded_channel();
@@ -541,6 +600,9 @@ mod tests {
                 started,
                 state: Arc::default(),
                 reject: AtomicBool::new(false),
+                brief_claim: AtomicBool::new(false),
+                model_settings,
+                model_calls: AtomicUsize::new(0),
             });
             let activity = ReplyActivity::default();
             tokio::spawn(run_queue(
@@ -773,9 +835,11 @@ mod tests {
         let token = crate::tts::SessionSlot::default().claim();
         let mut settings = AppSettings {
             ui_language: "en-US".into(),
+            tts_llm_provider_key: "openai".into(),
+            llm_openai_api_key: "fixture".into(),
             ..Default::default()
         };
-        let staged = prepare_with_cleanup(
+        let staged = prepare_with_models(
             text,
             &mut settings,
             &token,
@@ -786,9 +850,108 @@ mod tests {
                     .contains("Never read paths, URLs, commands, code, hashes or IDs verbatim."));
                 Ok(input.to_owned())
             },
+            |_, _, _, _| panic!("short reply must not invoke summarization"),
         )
         .unwrap();
         assert_eq!(staged, ("Open this path or visit this link.".to_owned(), 1));
+    }
+
+    #[test]
+    fn model_echoes_are_filtered_before_speech_with_the_summary_tail_preserved() {
+        let mut settings = AppSettings {
+            ui_language: "zh-CN".into(),
+            tts_llm_provider_key: "openai".into(),
+            llm_openai_api_key: "fixture".into(),
+            ..Default::default()
+        };
+        let token = crate::tts::SessionSlot::default().claim();
+        let phase = Mutex::new(ReadingPhase::Preparing);
+        for (input, expected) in [
+            (r"打开 .\config\settings.ini", "打开 这个路径"),
+            (r"打开 ..\config\settings.ini", "打开 这个路径"),
+            (r"打开 %APPDATA%\Fixture\settings.json", "打开 这个路径"),
+            ("打开 ~/settings.ini", "打开 这个路径"),
+            ("访问 www.example.test", "访问 这个链接"),
+            ("访问WWW.example.test", "访问这个链接"),
+            (
+                "查看 Windows/macOS、HTTP/2、和/或、1/2。",
+                "查看 Windows/macOS、HTTP/2、和/或、1/2。",
+            ),
+            (
+                "查看 docs/guide.md 和 src/tts/mod。",
+                "查看 这个路径 和 这个路径。",
+            ),
+        ] {
+            let staged = prepare_with_models(
+                input,
+                &mut settings,
+                &token,
+                &phase,
+                |_, _, text, _| Ok(text.to_owned()),
+                |_, _, _, _| panic!("short reply must not invoke summarization"),
+            )
+            .unwrap();
+            assert_eq!((staged.0.as_str(), staged.1), (expected, 1), "{input}");
+        }
+
+        let staged = prepare_with_models(
+            &"字".repeat(401),
+            &mut settings,
+            &token,
+            &phase,
+            |_, _, _, _| panic!("long reply must not invoke cleanup"),
+            |settings, _, _, _| {
+                assert_eq!(settings.tts_summary_detail, Detail::Brief);
+                Ok((r"请打开 C:\Fixture\settings.ini。".into(), 2))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (staged.0.as_str(), staged.1),
+            ("请打开 这个路径。\n完整内容去 Orca 看。", 2)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalid_reading_model_notifies_once_without_invoking_model_or_speech() {
+        for key in ["custom:removed", "unknown-provider"] {
+            let settings: AppSettings = serde_json::from_value(json!({
+                "ttsLlmProviderKey": key,
+                "llmCustomEndpoints": [{
+                    "id": "remaining", "name": "Fixture", "baseUrl": "https://example.test",
+                    "apiKey": "fixture", "model": "fixture", "apiMode": "chat_completions"
+                }]
+            }))
+            .unwrap();
+            assert_eq!(settings.tts_llm_provider_key, key);
+            let mut f = Fixture::with_model_settings(Some(settings)).await;
+            f.enqueue(r"Open C:\Fixture\settings.ini. This is the second sentence.");
+            tick(IDLE_WAIT).await;
+            assert_eq!(f.speech.model_calls.load(SeqCst), 0);
+            assert!(f.starts.try_recv().is_err());
+            assert_eq!(
+                f.notices.try_recv().unwrap(),
+                r"Open C:\Fixture\settings.ini."
+            );
+            tick(IDLE_WAIT).await;
+            assert!(f.notices.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn brief_slot_claim_after_sampling_restarts_the_full_stability_interval() {
+        let mut f = Fixture::new().await;
+        f.speech.brief_claim.store(true, SeqCst);
+        f.enqueue("Reply A.");
+        f.enqueue("Reply B.");
+        tick(IDLE_WAIT).await;
+        assert!(f.starts.try_recv().is_err());
+        tick(POLL).await;
+        tick(IDLE_WAIT - POLL).await;
+        assert!(f.starts.try_recv().is_err());
+        tick(POLL).await;
+        f.expect_start("Reply A.").end(ReplySpeechEnd::Finished);
+        assert!(f.notices.try_recv().is_err());
     }
 
     #[test]

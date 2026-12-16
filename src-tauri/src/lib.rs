@@ -560,6 +560,9 @@ pub fn run() {
             commands::retranscribe::cancel_retranscribe,
             commands::history_translation::translate_history_text,
             commands::history_translation::cancel_history_translation,
+            ai_dispatch::get_ai_dispatch_config,
+            ai_dispatch::save_ai_dispatch_config,
+            ai_dispatch::list_ai_dispatch_bots,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

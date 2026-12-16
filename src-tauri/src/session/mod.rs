@@ -554,7 +554,7 @@ impl SessionController {
             }
             SessionMessage::DispatchReady { submission, lookup } => {
                 if !state.injection_in_progress
-                    || !matches!(state.output_target, OutputTarget::AiDispatch(_))
+                    || !matches!(state.output_target, OutputTarget::AiDispatch { .. })
                     || self.injection_epoch.load(Ordering::SeqCst) != submission.epoch
                     || self.injection_cancel_flag.load(Ordering::SeqCst)
                 {
@@ -1014,7 +1014,7 @@ impl SessionController {
             hud.emit_correcting(state.is_correcting);
             hud.emit_intent(state.intent);
             let bot = match &state.output_target {
-                OutputTarget::AiDispatch(bot) => Some(bot.name.as_str()),
+                OutputTarget::AiDispatch { bot, .. } => Some(bot.name.as_str()),
                 OutputTarget::Cursor => None,
             };
             hud.emit_dispatch_target(bot);

@@ -367,7 +367,10 @@ impl AppState {
         {
             (
                 ProcessingIntent::Assistant,
-                OutputTarget::AiDispatch(bot.clone()),
+                OutputTarget::AiDispatch {
+                    bot: bot.clone(),
+                    reply_notification: self.dispatch_config.reply_notification,
+                },
             )
         } else if count == self.translation_count() && count > 0 {
             (ProcessingIntent::TranslateEn, OutputTarget::Cursor)
@@ -625,6 +628,7 @@ mod tests {
                 ai_dispatch_trigger: TapTrigger::DoubleTap,
                 translation_trigger: TapTrigger::TripleTap,
                 target: Some(target()),
+                reply_notification: false,
             };
             let t = Instant::now();
             state.handle_hotkey_pressed_at(t);
@@ -632,7 +636,7 @@ mod tests {
             let second = t + ms(50 + offset);
             state.handle_hotkey_pressed_at(second);
             assert_eq!(
-                matches!(state.output_target, OutputTarget::AiDispatch(_)),
+                matches!(state.output_target, OutputTarget::AiDispatch { .. }),
                 upgrades
             );
             let release = second + ms(20);
@@ -692,6 +696,7 @@ mod tests {
             ai_dispatch_trigger: TapTrigger::DoubleTap,
             translation_trigger: TapTrigger::Off,
             target: Some(frozen.clone()),
+            reply_notification: false,
         };
         let t = Instant::now();
         state.handle_hotkey_pressed_at(t);
@@ -699,8 +704,15 @@ mod tests {
         state.handle_hotkey_pressed_at(t + ms(20));
         let old_timer = state.upgrade_hold_generation().unwrap();
         state.dispatch_config.target = Some(target());
+        state.dispatch_config.reply_notification = true;
         state.handle_hotkey_released_at(t + ms(320));
-        assert_eq!(state.output_target, OutputTarget::AiDispatch(frozen));
+        assert_eq!(
+            state.output_target,
+            OutputTarget::AiDispatch {
+                bot: frozen,
+                reply_notification: false,
+            }
+        );
         state.reset();
         state.handle_hotkey_pressed_at(t + ms(500));
         assert_eq!(
@@ -717,6 +729,7 @@ mod tests {
             ai_dispatch_trigger: TapTrigger::DoubleTap,
             translation_trigger: TapTrigger::Off,
             target: None,
+            reply_notification: false,
         };
         let t = Instant::now();
         state.handle_hotkey_pressed_at(t);

@@ -130,6 +130,53 @@ impl CliOutput {
 }
 
 #[derive(Deserialize)]
+struct BotList {
+    bots: Vec<BotRow>,
+}
+
+#[derive(Deserialize)]
+struct BotRow {
+    id: uuid::Uuid,
+    name: String,
+}
+
+pub(super) async fn list_bots(executor: &dyn Executor) -> Result<Vec<BotTarget>, String> {
+    let output = executor
+        .run(
+            args(&["bot", "list", "--json"]),
+            Instant::now() + SHORT_TIMEOUT,
+        )
+        .await
+        .map_err(|err| {
+            log::warn!("Orca bot list process failed: {err:?}");
+            "Orca unavailable".to_owned()
+        })?;
+    if output.code != Some(0) {
+        log::warn!(
+            "Orca bot list exited with {:?}, error={:?}",
+            output.code,
+            output.error_code()
+        );
+        return Err("Orca unavailable".to_owned());
+    }
+    let found: BotList = serde_json::from_value(
+        result(&output)
+            .ok_or_else(|| "Orca returned invalid bot list".to_owned())?
+            .clone(),
+    )
+    .map_err(|_| "Orca returned invalid bot list".to_owned())?;
+    Ok(found
+        .bots
+        .into_iter()
+        .filter(|row| !row.name.is_empty())
+        .map(|row| BotTarget {
+            uuid: row.id,
+            name: row.name,
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
 struct Chats {
     bot: String,
     chats: Vec<ChatRow>,
@@ -410,6 +457,82 @@ mod tests {
             .skip(1)
             .collect::<Vec<_>>();
         std::fs::write(file, serde_json::to_vec(&args).unwrap()).unwrap();
+    }
+
+    struct StubExecutor {
+        expected_args: Vec<String>,
+        response: Result<(Option<i32>, serde_json::Value), RunError>,
+    }
+
+    impl Executor for StubExecutor {
+        fn run(&self, received: Vec<String>, _deadline: Instant) -> Job<Result<CliOutput, RunError>> {
+            assert_eq!(received, self.expected_args);
+            let reply = match &self.response {
+                Ok((code, json)) => Ok(CliOutput {
+                    code: *code,
+                    json: json.clone(),
+                }),
+                Err(RunError::MissingExecutable) => Err(RunError::MissingExecutable),
+                Err(RunError::Spawn) => Err(RunError::Spawn),
+                Err(RunError::Timeout) => Err(RunError::Timeout),
+                Err(RunError::LostOutput) => Err(RunError::LostOutput),
+            };
+            Box::pin(async move { reply })
+        }
+    }
+
+    #[tokio::test]
+    async fn lists_bots_from_fake_cli_and_handles_unavailable_orca() {
+        let first_id = uuid::Uuid::from_u128(1);
+        let second_id = uuid::Uuid::from_u128(2);
+        let executor = StubExecutor {
+            expected_args: args(&["bot", "list", "--json"]),
+            response: Ok((
+                Some(0),
+                json!({
+                    "ok": true,
+                    "result": {
+                        "bots": [
+                            { "id": first_id, "name": "Alpha" },
+                            { "id": second_id, "name": "Beta" },
+                            { "id": uuid::Uuid::from_u128(3), "name": "" }
+                        ]
+                    }
+                }),
+            )),
+        };
+        let bots = list_bots(&executor).await.unwrap();
+        assert_eq!(
+            bots,
+            vec![
+                BotTarget {
+                    uuid: first_id,
+                    name: "Alpha".into()
+                },
+                BotTarget {
+                    uuid: second_id,
+                    name: "Beta".into()
+                },
+            ]
+        );
+
+        let offline = StubExecutor {
+            expected_args: args(&["bot", "list", "--json"]),
+            response: Ok((
+                Some(1),
+                json!({
+                    "ok": false,
+                    "error": { "code": "runtime_unavailable" }
+                }),
+            )),
+        };
+        assert!(list_bots(&offline).await.is_err());
+
+        let missing = StubExecutor {
+            expected_args: args(&["bot", "list", "--json"]),
+            response: Err(RunError::MissingExecutable),
+        };
+        assert!(list_bots(&missing).await.is_err());
     }
 
     #[tokio::test]

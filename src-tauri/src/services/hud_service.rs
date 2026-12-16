@@ -173,22 +173,29 @@ impl HudSnapshot {
 // Order each show/exit and the actual UI operation under the same lock.
 // Checking before a callback starts is insufficient if it races the next show.
 #[derive(Default)]
-struct WindowGeneration(Mutex<u64>);
+struct WindowGeneration(Mutex<WindowState>);
+
+#[derive(Default)]
+struct WindowState {
+    generation: u64,
+    occupied: bool,
+}
 
 impl WindowGeneration {
-    fn advance_if(&self, allowed: impl FnOnce(u64) -> bool, update: impl FnOnce()) -> Option<u64> {
+    fn advance_if(&self, occupied: bool, allowed: impl FnOnce(&WindowState) -> bool, update: impl FnOnce()) -> Option<u64> {
         let mut current = self.0.lock().unwrap();
-        if !allowed(*current) {
+        if !allowed(&current) {
             return None;
         }
-        *current += 1;
+        current.generation += 1;
+        current.occupied = occupied;
         update();
-        Some(*current)
+        Some(current.generation)
     }
 
     fn with_current(&self, generation: u64, update: impl FnOnce()) -> bool {
         let current = self.0.lock().unwrap();
-        if *current != generation {
+        if current.generation != generation {
             return false;
         }
         update();
@@ -214,19 +221,31 @@ impl HudService {
         presentation: HudPresentation,
         allowed: impl FnOnce() -> bool,
     ) -> Option<u64> {
-        let generation = self.window_generation.advance_if(
-            |_| allowed(),
-            || {
-                if matches!(
-                    presentation,
-                    HudPresentation::Stream | HudPresentation::Batch
-                ) {
-                    self.reset_display();
-                }
-                // Record the presentation before later state events for a cold WebView.
-                self.emit_presentation_mode(presentation);
-            },
-        )?;
+        self.show_content(presentation, true, |_| allowed(), || {})
+    }
+
+    pub(crate) fn show_dispatch_notice(&self, notice: impl FnOnce() -> crate::ai_dispatch::DispatchNotice) -> Option<u64> {
+        self.show_content(HudPresentation::Stream, false, |state| !state.occupied, || {
+            self.emit_dispatch_notice(&notice());
+        })
+    }
+
+    fn show_content(
+        &self,
+        presentation: HudPresentation,
+        occupied: bool,
+        allowed: impl FnOnce(&WindowState) -> bool,
+        emit_content: impl FnOnce(),
+    ) -> Option<u64> {
+        let generation = self.window_generation.advance_if(occupied, allowed, || {
+            self.send_dispatch_notice(serde_json::Value::Null);
+            if matches!(presentation, HudPresentation::Stream | HudPresentation::Batch) {
+                self.reset_display();
+            }
+            // Record the presentation before its content for a cold WebView.
+            self.emit_presentation_mode(presentation);
+            emit_content();
+        })?;
 
         // Create (if not warmed up yet), size, and reveal on the main thread
         // without blocking the caller so a cold HUD WebView2 creation never
@@ -254,6 +273,10 @@ impl HudService {
     }
 
     pub fn finish_reading(&self, generation: u64, delay_ms: u64) {
+        self.finish_presentation(generation, delay_ms);
+    }
+
+    pub(crate) fn finish_presentation(&self, generation: u64, delay_ms: u64) {
         if delay_ms == 0 {
             self.hide_window(Some(generation));
             return;
@@ -275,12 +298,14 @@ impl HudService {
         self.hide_window(None);
     }
 
-    fn hide_window(&self, reading: Option<u64>) {
+    fn hide_window(&self, expected: Option<u64>) {
         let Some(generation) = self.window_generation.advance_if(
-            |current| reading.is_none_or(|expected| expected == current),
+            false,
+            |current| expected.is_none_or(|id| id == current.generation),
             || {
                 let _ = self.app_handle.emit_to("hud", "hud:exit", json!({}));
-                if reading.is_some() {
+                self.send_dispatch_notice(serde_json::Value::Null);
+                if expected.is_some() {
                     self.emit_error(None);
                     self.emit_caption(None);
                 }
@@ -424,6 +449,21 @@ impl HudService {
         let _ = self.app_handle.emit("state:intent", payload);
     }
 
+    pub(crate) fn emit_dispatch_target(&self, bot: Option<&str>) {
+        let payload = json!({ "bot": bot });
+        self.cache_event("state:dispatch_target", &payload);
+        let _ = self.app_handle.emit_to("hud", "state:dispatch_target", payload);
+    }
+
+    fn emit_dispatch_notice(&self, notice: &crate::ai_dispatch::DispatchNotice) {
+        self.send_dispatch_notice(json!({ "key": notice.status.hud_key(), "bot": notice.bot, "copied": notice.copied }));
+    }
+
+    fn send_dispatch_notice(&self, payload: serde_json::Value) {
+        self.cache_event("state:dispatch_notice", &payload);
+        let _ = self.app_handle.emit_to("hud", "state:dispatch_notice", payload);
+    }
+
     /// Report the state of a read. `None` means it ended.
     pub fn emit_reading(
         &self,
@@ -458,6 +498,9 @@ impl HudService {
     }
 
     pub fn emit_error(&self, message: Option<&str>) {
+        if message.is_some() {
+            self.send_dispatch_notice(serde_json::Value::Null);
+        }
         let payload = json!({
             "message": message,
         });
@@ -474,6 +517,7 @@ impl HudService {
         self.emit_recognizing(None);
         self.emit_correcting(false);
         self.emit_intent(ProcessingIntent::Assistant);
+        self.emit_dispatch_target(None);
         self.emit_error(None);
         self.clear_transcript();
         self.emit_audio_level(0.0);
@@ -490,16 +534,16 @@ mod tests {
     #[test]
     fn a_new_presentation_rejects_late_reading_frames_and_both_stages_of_hide() {
         let window = super::WindowGeneration::default();
-        let read = window.advance_if(|_| true, || {}).unwrap();
-        let exiting = window.advance_if(|id| id == read, || {}).unwrap();
-        let recording = window.advance_if(|_| true, || {}).unwrap();
+        let read = window.advance_if(true, |_| true, || {}).unwrap();
+        let exiting = window.advance_if(false, |state| state.generation == read, || {}).unwrap();
+        let recording = window.advance_if(true, |_| true, || {}).unwrap();
         assert!(!window.with_current(read, || panic!("stale reading frame")));
         assert!(!window.with_current(exiting, || panic!("stale window hide")));
         assert!(window
-            .advance_if(|id| id == read, || panic!("stale exit"))
+            .advance_if(false, |state| state.generation == read, || panic!("stale exit"))
             .is_none());
         assert!(window
-            .advance_if(|_| false, || panic!("late read"))
+            .advance_if(true, |_| false, || panic!("late read"))
             .is_none());
         assert!(window.with_current(recording, || {}));
     }
@@ -517,6 +561,22 @@ mod tests {
             snapshot.events,
             [("state:recording_style", style), ("asr:event", transcript)]
         );
+    }
+
+    #[test]
+    fn a_dispatch_owns_its_hide_generation_and_cannot_take_a_reading_hud() {
+        let window = super::WindowGeneration::default();
+        let dictation = window.advance_if(true, |_| true, || {}).unwrap();
+        let exit = window.advance_if(false, |s| s.generation == dictation, || {}).unwrap();
+        let notice = window.advance_if(false, |s| !s.occupied, || {}).unwrap();
+        assert!(window.advance_if(false, |s| s.generation == dictation, || panic!("old cleanup")).is_none());
+        assert!(!window.with_current(exit, || panic!("previous fade hid notice")));
+        assert!(window.with_current(notice, || {}));
+        assert!(window.advance_if(false, |s| s.generation == notice, || {}).is_some());
+
+        let reading = window.advance_if(true, |_| true, || {}).unwrap();
+        assert!(window.advance_if(false, |s| !s.occupied, || panic!("late receipt touched a read")).is_none());
+        assert!(window.with_current(reading, || {}));
     }
 
     #[test]

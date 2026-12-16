@@ -250,12 +250,17 @@ impl LlmService {
         Some(Self { settings, intent })
     }
 
-    pub async fn correct(&self, text: &str) -> LlmCorrectionResult {
+    pub async fn correct(&self, text: &str, log_content: bool) -> LlmCorrectionResult {
         let intent = self.intent;
         let client = LLMClient::with_http(
             build_llm_config_from_settings(&self.settings),
             crate::llm::warm::session_client(),
         );
+        let client = if log_content {
+            client
+        } else {
+            client.without_content_logging()
+        };
         let request = CorrectionRequest::new(&self.settings, text, intent);
         let started_at = std::time::Instant::now();
         let input_chars = request.text.chars().count();
@@ -284,7 +289,11 @@ impl LlmService {
                     intent,
                     elapsed_ms,
                     input_chars,
-                    err
+                    if log_content {
+                        err.to_string()
+                    } else {
+                        "response details omitted".into()
+                    }
                 );
                 LlmCorrectionResult {
                     text: text.to_string(),

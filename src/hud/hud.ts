@@ -89,6 +89,10 @@ let lastLevelAt = 0;
 let openingSilenceDevice: string | null = null;
 // Independent of the transcript, which can still update while a notice is visible.
 let currentErrorMessage = "";
+type DispatchNoticeKey = "dispatchSent" | "dispatchFailOrca" | "dispatchFailBot" | "dispatchFailOther" | "dispatchUncertain";
+type DispatchNotice = { key: DispatchNoticeKey; bot: string; copied: boolean };
+let dispatchTarget: string | null = null;
+let dispatchNotice: DispatchNotice | null = null;
 let currentIntent: "assistant" | "translate_en" = "assistant";
 /// Fixed for a session by the backend: the window is sized to match.
 let hudPresentation: "stream" | "batch" | "compact_read" | "caption" = "stream";
@@ -254,7 +258,7 @@ function fitText(text: string): string {
   if (!text) return text;
   const measureEl = getTextMeasureEl();
   const maxHeight = textAreaLineHeight * maxLines() + 1;
-  const batch = hudPresentation === "batch" && currentMode !== "error";
+  const batch = hudPresentation === "batch" && currentMode !== "error" && !dispatchNotice;
   if (batch) text = text.replace(/\s+/gu, " ");
   measureEl.textContent = text;
   if (measureEl.scrollHeight <= maxHeight) return text;
@@ -278,7 +282,7 @@ function fitText(text: string): string {
     const line = textAreaLineHeight + 1;
     return fitEdge(true, line) + "\n" + fitEdge(false, line);
   }
-  return fitEdge(currentMode === "error", maxHeight);
+  return fitEdge(currentMode === "error" || !!dispatchNotice, maxHeight);
 }
 
 window.addEventListener("resize", () => {
@@ -354,6 +358,11 @@ const errorCodeMessages: Record<string, HudMessageKey> = {
   clipboard_concealed: "readingClipboardConcealed",
   clipboard_unavailable: "readingClipboardUnavailable",
 };
+
+function dispatchNoticeText(notice: DispatchNotice) {
+  const copy = notice.copied ? (currentLocale === "en-US" ? " " : "") + t("dispatchCopiedSuffix") : "";
+  return t(notice.key).replace("{bot}", () => notice.bot) + copy;
+}
 
 function errorText() {
   const overLimit = /^summary_limit:(\d+):(\d+)$/.exec(currentErrorMessage);
@@ -750,13 +759,14 @@ function updateBatchPreview(hasText: boolean) {
 function renderTranscript() {
   const showError = currentMode === "error";
   // Trim caption punctuation before measuring the displayed text.
-  const rawText = showError ? errorText()
-    : isCaptionMode() ? trimCaptionPunctuation(captionText)
+  const rawText = showError && !dispatchNotice ? errorText()
+    : isCaptionMode() && !showError ? trimCaptionPunctuation(captionText)
+    : dispatchNotice ? dispatchNoticeText(dispatchNotice)
     : partialText || lastNonEmptyText;
   // Only dictation has words still in flux; during post-recording refinement
   // the entire streaming draft dims evenly as a single provisional snapshot.
   const pendingLength =
-    hudPresentation !== "stream" || showError || currentMode === "refining"
+    hudPresentation !== "stream" || showError || dispatchNotice || currentMode === "refining"
       ? 0
       : partialText
         ? partialText.length - partialCommitted
@@ -773,7 +783,7 @@ function renderTranscript() {
     showIcon("mic");
     silenceDevice.textContent = openingSilenceDevice;
   }
-  const hideText = compactRead || showSilence || (hudPresentation === "batch" && !batchPreviewVisible && !showError);
+  const hideText = compactRead || showSilence || (hudPresentation === "batch" && !batchPreviewVisible && !showError && !dispatchNotice);
   setLayoutMode(compactRead, !hideText && !!rawText);
   if (hideText) {
     setTextAreaContent("", false);
@@ -962,7 +972,15 @@ function handleTranscriptUpdate(
   renderTranscript();
 }
 
+function clearDispatchNotice() {
+  if (!dispatchNotice) return;
+  const wasError = dispatchNotice.key !== "dispatchSent" && currentMode === "error";
+  dispatchNotice = null;
+  if (wasError) updateStatus("idle");
+}
+
 function handleErrorUpdate(message: string | undefined) {
+  if (message) clearDispatchNotice();
   currentErrorMessage = message?.trim() ?? "";
   if (currentErrorMessage) {
     updateStatus("error");
@@ -999,6 +1017,7 @@ function renderIntentChip() {
   if (!intentChip) return;
 
   if (isReadingMode()) {
+    intentChip.classList.remove("dispatch");
     document.body.classList.remove("translate-intent");
     if (currentMode === "reading_speak") {
       intentChip.textContent = "";
@@ -1020,8 +1039,10 @@ function renderIntentChip() {
     return;
   }
 
-  intentChip.textContent = "";
+  intentChip.textContent = dispatchTarget && !dispatchNotice
+    ? t("dispatchChip").replace("{bot}", () => dispatchTarget ?? "") : "";
   intentChip.classList.remove("translate");
+  intentChip.classList.toggle("dispatch", !!dispatchTarget && !dispatchNotice);
   document.body.classList.toggle("translate-intent", currentIntent === "translate_en");
 }
 
@@ -1119,6 +1140,20 @@ async function initListeners() {
     updateIntent(event.payload?.intent);
   });
 
+  await add<{ bot: string | null }>("state:dispatch_target", ({ payload }) => {
+    dispatchTarget = payload.bot;
+    renderIntentChip();
+    renderTranscript();
+  });
+
+  await add<DispatchNotice | null>("state:dispatch_notice", ({ payload }) => {
+    clearDispatchNotice();
+    dispatchNotice = payload;
+    if (payload) updateStatus(payload.key === "dispatchSent" ? "idle" : "error");
+    renderIntentChip();
+    renderTranscript();
+  });
+
   await add("state:error", (event: { payload?: { message?: string } }) => {
     handleErrorUpdate(event.payload?.message);
   });
@@ -1127,6 +1162,7 @@ async function initListeners() {
     "state:reading",
     (event: { payload?: { phase?: string; kind?: string; source?: string; part?: number; total?: number } }) => {
     const phase = event.payload?.phase;
+    if (phase) clearDispatchNotice();
     // The kind arrives with every phase of a session; it is set before the
     // status so the chip drawn by updateStatus is already the right one.
     const kind = event.payload?.kind;
@@ -1155,6 +1191,7 @@ async function initListeners() {
     (event: { payload?: { text?: string | null } }) => {
       captionText = event.payload?.text ?? "";
       if (isCaptionMode()) {
+        if (captionText) clearDispatchNotice();
         renderTranscript();
       }
     },
@@ -1215,6 +1252,8 @@ async function initListeners() {
       const held = [...heldEvents.values()];
       heldEvents.clear();
       held.forEach((apply) => apply());
+      clearDispatchNotice();
+      dispatchTarget = null;
       cancelBatchPreviewTimer();
       batchPreviewVisible = false;
       const mode = event.payload?.mode;
@@ -1236,6 +1275,7 @@ async function initListeners() {
       capsuleSnapNext = true;
       capsuleFloorWidth = 0;
       enterHud();
+      renderIntentChip();
       renderTranscript();
     },
   );

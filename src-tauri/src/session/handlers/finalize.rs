@@ -1,4 +1,5 @@
 use crate::ai_dispatch::{DispatchReceipt, FinalText};
+use crate::services::history_service::HistoryWrite;
 use crate::session::{
     InjectionOutcome, ASR_FINAL_WAIT_MS, ERROR_HIDE_DELAY_MS, FINALIZE_HIDE_DELAY_MS,
 };
@@ -27,7 +28,7 @@ impl SessionController {
             None
         };
 
-        self.persist_final_text(
+        let _ = self.persist_final_text(
             state,
             FinalText {
                 text,
@@ -88,7 +89,7 @@ impl SessionController {
         state: &mut AppState,
         final_text: FinalText,
         target_app: Option<crate::foreground_app::TargetAppIdentity>,
-    ) {
+    ) -> HistoryWrite {
         state.final_injected = true;
         state.injection_in_progress = false;
         let FinalText {
@@ -108,7 +109,7 @@ impl SessionController {
         );
 
         let history = crate::services::history_service::HistoryService::new();
-        let _ = history.persist_with_id(
+        let write = history.persist_with_id(
             *state
                 .session_record_id
                 .get_or_insert_with(uuid::Uuid::new_v4),
@@ -133,6 +134,7 @@ impl SessionController {
         // is now tracked by the database.
         state.session_audio_path = None;
         self.discard_session_refinement_audio_file(state, "refinement_complete");
+        write
     }
 
     /// History already owns the recording. Keep the final notice readable

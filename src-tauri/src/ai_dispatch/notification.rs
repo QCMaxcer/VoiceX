@@ -8,6 +8,7 @@ use super::orca::{self, Chat, Executor, TurnResult};
 pub(super) enum Notice {
     Turn(TurnResult),
     SendFailed,
+    SendFailedPlain,
     SendUncertain,
 }
 
@@ -72,6 +73,8 @@ pub(super) fn notification_body(locale: &str, notice: Notice) -> String {
     match (notice, chinese) {
         (Notice::SendFailed, true) => "没发出去，原话在 VoiceX 历史里",
         (Notice::SendFailed, false) => "Not sent. The text is in VoiceX history.",
+        (Notice::SendFailedPlain, true) => "没发出去",
+        (Notice::SendFailedPlain, false) => "Not sent.",
         (Notice::SendUncertain, true) => "不确定发出去没有，去 Orca 看一下",
         (Notice::SendUncertain, false) => "Not sure it was sent. Check Orca.",
         (Notice::Turn(TurnResult::Reply(Some(reply))), _) => return reply,

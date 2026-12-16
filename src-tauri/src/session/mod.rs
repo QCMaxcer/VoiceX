@@ -571,9 +571,9 @@ impl SessionController {
                 // Commit and hand history ownership off before spawning send. The coordinator
                 // cannot accept another Esc until this turn returns, with the session already idle.
                 let text = submission.final_text.text.clone();
-                self.persist_final_text(state, submission.final_text, None);
+                let history_write = self.persist_final_text(state, submission.final_text, None);
                 self.hide_hud_and_reset_state(state);
-                let pending = lookup.commit(service, text, locale);
+                let pending = lookup.commit(service, text, locale, history_write);
                 tauri::async_runtime::spawn(async move {
                     controller.send_message(SessionMessage::DispatchDone { receipt: pending.await });
                 });

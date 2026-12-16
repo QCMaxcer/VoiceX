@@ -16,11 +16,15 @@ pub(crate) enum OutputTarget {
     AiDispatch(BotTarget),
 }
 
+use futures_util::FutureExt;
 use std::{fmt, sync::Arc};
 use tauri::AppHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::state::{ProcessingIntent, RecordingStyle};
+use crate::{
+    services::history_service::HistoryWrite,
+    state::{ProcessingIntent, RecordingStyle},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DispatchStatus {
@@ -92,6 +96,7 @@ impl LookupResult {
         service: DispatchService,
         text: String,
         locale: String,
+        history_write: HistoryWrite,
     ) -> impl std::future::Future<Output = DispatchReceipt> + Send + 'static {
         let pending = self.chat.map(|chat| {
             let receipt = orca::start_send(service.executor.as_ref(), &chat, &text);
@@ -121,12 +126,13 @@ impl LookupResult {
                 locale,
                 service,
                 destination,
+                history_write,
             }
         }
     }
 }
 
-/// The background receipt owns its data, never the active recording or its history.
+/// The background receipt can observe its own history write, but cannot change it.
 pub struct DispatchReceipt {
     bot: String,
     text: String,
@@ -134,6 +140,7 @@ pub struct DispatchReceipt {
     locale: String,
     service: DispatchService,
     destination: Option<orca::Chat>,
+    history_write: HistoryWrite,
 }
 
 impl fmt::Debug for DispatchReceipt {
@@ -166,12 +173,25 @@ impl DispatchReceipt {
             .is_some_and(|hud| hud.send(self.notice()).is_ok())
     }
 
-    pub(crate) fn notify_if_unsent(&self) {
+    #[cfg(test)]
+    pub(crate) fn history_write_finished(&self) -> bool {
+        self.history_write
+            .as_ref()
+            .is_ok_and(|task| task.inner().is_finished())
+    }
+
+    pub(crate) fn notify_if_unsent(self) {
         if !self.sent() && !self.service.shutdown.is_cancelled() {
             let notice = if self.status == DispatchStatus::Uncertain {
                 notification::Notice::SendUncertain
-            } else {
+            } else if matches!(
+                self.history_write.ok().and_then(FutureExt::now_or_never),
+                Some(Ok(Ok(true)))
+            ) {
                 notification::Notice::SendFailed
+            } else {
+                // Do not delay the notification or claim a pending/failed write succeeded.
+                notification::Notice::SendFailedPlain
             };
             (self.service.notify)(&self.bot, &self.locale, notice, self.destination.as_ref());
         }

@@ -10,6 +10,8 @@ use crate::state::{ProcessingIntent, RecordingStyle};
 use crate::storage;
 use crate::storage::HistoryRecord;
 
+pub(crate) type HistoryWrite = Result<tauri::async_runtime::JoinHandle<Result<bool, String>>, String>;
+
 pub const HISTORY_ERROR_NONE: i32 = 0;
 pub const HISTORY_ERROR_ASR_FAILED: i32 = 1;
 
@@ -72,7 +74,7 @@ impl HistoryService {
         llm_model_name: Option<String>,
         target_app: Option<TargetAppIdentity>,
         app_handle: Option<AppHandle>,
-    ) -> Result<tauri::async_runtime::JoinHandle<Result<bool, String>>, String> {
+    ) -> HistoryWrite {
         let settings = match storage::get_settings_cached() {
             Ok(s) => s,
             Err(e) => {

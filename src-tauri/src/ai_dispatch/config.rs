@@ -2,11 +2,12 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum TapTrigger {
+pub enum TapTrigger {
     #[default]
     Off,
     DoubleTap,
@@ -25,14 +26,14 @@ impl TapTrigger {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct BotTarget {
+pub struct BotTarget {
     pub uuid: uuid::Uuid,
     pub name: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct DispatchConfig {
+pub struct DispatchConfig {
     pub ai_dispatch_trigger: TapTrigger,
     pub translation_trigger: TapTrigger,
     pub target: Option<BotTarget>,
@@ -81,6 +82,7 @@ impl DispatchConfig {
 pub(crate) struct ConfigFile {
     path: PathBuf,
     deferred_initialization: bool,
+    write_lock: Mutex<()>,
 }
 
 impl ConfigFile {
@@ -91,6 +93,7 @@ impl ConfigFile {
         let mut file = Self {
             path: root.join("ai-dispatch.json"),
             deferred_initialization: false,
+            write_lock: Mutex::new(()),
         };
         if !file.path.try_exists()? {
             let trigger = match official() {
@@ -125,12 +128,34 @@ impl ConfigFile {
         Ok(config)
     }
 
-    #[allow(dead_code)] // Used by phase 2; no settings commands in phase 1.
     pub(crate) fn write(&self, config: &DispatchConfig) -> io::Result<()> {
-        self.stage(config)?
-            .persist(&self.path)
-            .map_err(|e| e.error)?;
-        Ok(())
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.write_with_persist(config, |temp, path| {
+            temp.persist(path).map(|_| ()).map_err(|e| e.error)
+        })
+    }
+
+    pub(crate) fn save(&self, config: &DispatchConfig) -> Result<DispatchConfig, String> {
+        match self.write(config) {
+            Ok(()) => Ok(config.clone()),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                log::warn!("Rejected invalid ai-dispatch config: {err}");
+                Err("invalid_config".to_owned())
+            }
+            Err(err) => {
+                log::warn!("Failed to write ai-dispatch.json: {err}");
+                Err("write_error".to_owned())
+            }
+        }
+    }
+
+    fn write_with_persist(
+        &self,
+        config: &DispatchConfig,
+        persist: impl FnOnce(tempfile::NamedTempFile, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let temp = self.stage(config)?;
+        persist(temp, &self.path)
     }
 
     fn stage(&self, config: &DispatchConfig) -> io::Result<tempfile::NamedTempFile> {
@@ -217,5 +242,68 @@ mod tests {
         let file = ConfigFile::initialize(root.path(), read_official).unwrap();
         assert_eq!(file.read().unwrap().translation_trigger, TapTrigger::Off);
         assert!(file.path.is_file());
+    }
+
+    #[test]
+    fn save_rejects_duplicate_triggers_and_returns_persisted_config() {
+        let root = tempfile::tempdir().unwrap();
+        let file = ConfigFile::initialize(root.path(), || Ok("double_tap".into())).unwrap();
+
+        for duplicate in [TapTrigger::DoubleTap, TapTrigger::TripleTap] {
+            let invalid = DispatchConfig {
+                ai_dispatch_trigger: duplicate,
+                translation_trigger: duplicate,
+                target: None,
+            };
+            assert_eq!(file.save(&invalid).unwrap_err(), "invalid_config");
+            assert_eq!(
+                file.read().unwrap().translation_trigger,
+                TapTrigger::DoubleTap
+            );
+        }
+
+        let valid = DispatchConfig {
+            ai_dispatch_trigger: TapTrigger::DoubleTap,
+            translation_trigger: TapTrigger::TripleTap,
+            target: Some(BotTarget {
+                uuid: uuid::Uuid::from_u128(1),
+                name: "Helper".into(),
+            }),
+        };
+        assert_eq!(file.save(&valid).unwrap(), valid);
+        assert_eq!(file.read().unwrap(), valid);
+    }
+
+    #[test]
+    fn atomic_write_failures_keep_original_file_intact() {
+        let root = tempfile::tempdir().unwrap();
+        let file = ConfigFile::initialize(root.path(), || Ok("double_tap".into())).unwrap();
+        let original = file.read().unwrap();
+        let next = DispatchConfig {
+            ai_dispatch_trigger: TapTrigger::TripleTap,
+            translation_trigger: TapTrigger::DoubleTap,
+            target: None,
+        };
+
+        // Simulate atomic replace failure: original file must keep its previous contents.
+        let err = file
+            .write_with_persist(&next, |_temp, _path| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated replace failure",
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(file.read().unwrap(), original);
+
+        // Simulate temp-file staging failure in a missing parent directory: returns short error category.
+        let broken = ConfigFile {
+            path: root.path().join("missing-dir").join("ai-dispatch.json"),
+            deferred_initialization: false,
+            write_lock: Mutex::new(()),
+        };
+        assert_eq!(broken.save(&next).unwrap_err(), "write_error");
+        assert!(!broken.path.exists());
     }
 }

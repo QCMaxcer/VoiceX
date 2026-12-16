@@ -5,9 +5,8 @@ mod orca;
 #[cfg(test)]
 pub(crate) mod testing;
 
-#[cfg(test)]
-pub(crate) use config::TapTrigger;
-pub(crate) use config::{BotTarget, ConfigFile, DispatchConfig};
+pub use config::{BotTarget, DispatchConfig, TapTrigger};
+pub(crate) use config::ConfigFile;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) enum OutputTarget {
@@ -244,6 +243,10 @@ impl DispatchService {
         LookupResult { bot, chat }
     }
 
+    pub(crate) async fn list_bots(&self) -> Result<Vec<BotTarget>, String> {
+        orca::list_bots(self.executor.as_ref()).await
+    }
+
     fn follow(&self, chat: orca::Chat, request_id: String, text: String, locale: String) {
         let service = self.clone();
         tauri::async_runtime::spawn(async move {
@@ -258,4 +261,29 @@ impl DispatchService {
             }
         });
     }
+}
+
+#[tauri::command]
+pub fn get_ai_dispatch_config(
+    config: tauri::State<'_, ConfigFile>,
+) -> Result<DispatchConfig, String> {
+    config.read().map_err(|err| {
+        log::warn!("Cannot read ai-dispatch.json: {err}");
+        "read_error".to_owned()
+    })
+}
+
+#[tauri::command]
+pub fn save_ai_dispatch_config(
+    config: DispatchConfig,
+    file: tauri::State<'_, ConfigFile>,
+) -> Result<DispatchConfig, String> {
+    file.save(&config)
+}
+
+#[tauri::command]
+pub async fn list_ai_dispatch_bots(
+    service: tauri::State<'_, DispatchService>,
+) -> Result<Vec<BotTarget>, String> {
+    service.list_bots().await
 }

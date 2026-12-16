@@ -292,6 +292,7 @@ const enUS = {
     translationNeedsLlm: 'Turn on translation mode in LLM settings first.',
     aiDispatchTrigger: 'AI dispatch trigger',
     aiDispatchTarget: 'Send to',
+    aiDispatchReplyNotify: 'Notify when the bot replies',
     tripleTap: 'Triple-tap hotkey',
     usedByTranslation: '(used by translation)',
     usedByAiDispatch: '(used by AI dispatch)',

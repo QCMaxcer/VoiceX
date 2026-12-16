@@ -292,6 +292,7 @@ const zhCN = {
     translationNeedsLlm: '请先在 LLM 设置中开启翻译模式。',
     aiDispatchTrigger: 'AI 派发触发方式',
     aiDispatchTarget: '发给',
+    aiDispatchReplyNotify: 'Bot 回复后弹通知',
     tripleTap: '三击热键',
     usedByTranslation: '（已用于翻译）',
     usedByAiDispatch: '（已用于 AI 派发）',

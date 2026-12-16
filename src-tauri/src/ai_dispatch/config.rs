@@ -37,6 +37,8 @@ pub struct DispatchConfig {
     pub ai_dispatch_trigger: TapTrigger,
     pub translation_trigger: TapTrigger,
     pub target: Option<BotTarget>,
+    #[serde(default)]
+    pub reply_notification: bool,
 }
 
 impl Default for DispatchConfig {
@@ -55,6 +57,7 @@ impl DispatchConfig {
                 TapTrigger::DoubleTap
             },
             target: None,
+            reply_notification: false,
         }
     }
 
@@ -196,6 +199,7 @@ mod tests {
             ai_dispatch_trigger: TapTrigger::TripleTap,
             translation_trigger: TapTrigger::TripleTap,
             target: None,
+            reply_notification: false,
         };
         assert_eq!(
             file.write(&config).unwrap_err().kind(),
@@ -254,6 +258,7 @@ mod tests {
                 ai_dispatch_trigger: duplicate,
                 translation_trigger: duplicate,
                 target: None,
+                reply_notification: false,
             };
             assert_eq!(file.save(&invalid).unwrap_err(), "invalid_config");
             assert_eq!(
@@ -269,9 +274,24 @@ mod tests {
                 uuid: uuid::Uuid::from_u128(1),
                 name: "Helper".into(),
             }),
+            reply_notification: true,
         };
         assert_eq!(file.save(&valid).unwrap(), valid);
         assert_eq!(file.read().unwrap(), valid);
+    }
+
+    #[test]
+    fn legacy_config_without_reply_notification_reads_as_false() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("ai-dispatch.json");
+        fs::write(
+            &path,
+            r#"{"aiDispatchTrigger":"double_tap","translationTrigger":"triple_tap","target":null}"#,
+        )
+        .unwrap();
+        let file = ConfigFile::initialize(root.path(), || Ok("off".into())).unwrap();
+        let config = file.read().unwrap();
+        assert!(!config.reply_notification);
     }
 
     #[test]
@@ -283,6 +303,7 @@ mod tests {
             ai_dispatch_trigger: TapTrigger::TripleTap,
             translation_trigger: TapTrigger::DoubleTap,
             target: None,
+            reply_notification: false,
         };
 
         // Simulate atomic replace failure: original file must keep its previous contents.

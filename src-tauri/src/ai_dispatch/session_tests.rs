@@ -58,6 +58,7 @@ fn config(dispatch: TapTrigger, translation: TapTrigger) -> DispatchConfig {
             uuid: uuid::Uuid::new_v4(),
             name: uuid::Uuid::new_v4().simple().to_string(),
         }),
+        reply_notification: true,
     }
 }
 
@@ -193,7 +194,7 @@ async fn dispatch_and_translation_override_each_other_and_commit_once() {
         let (controller, mut state, mut rx) =
             new_session(&io, config(TapTrigger::TripleTap, TapTrigger::DoubleTap), 3);
         assert_eq!(state.intent, ProcessingIntent::Assistant);
-        assert!(matches!(state.output_target, OutputTarget::AiDispatch(_)));
+        assert!(matches!(state.output_target, OutputTarget::AiDispatch { .. }));
         controller.maybe_inject_final_state(&mut state);
         recv(&mut io.calls).await.home();
         let ready = recv(&mut rx).await;
@@ -500,4 +501,79 @@ async fn dispatch_correction_does_not_log_request_or_reply_at_debug_level() {
     assert!(submission.final_text.llm_invoked && submission.final_text.corrected);
     assert_eq!(submission.final_text.text, OUTPUT);
     http.await.unwrap();
+}
+
+#[tokio::test]
+async fn reply_notification_off_skips_wait_even_if_enabled_mid_recording() {
+    let mut io = TestIo::new(true);
+    let mut cfg = config(TapTrigger::DoubleTap, TapTrigger::Off);
+    cfg.reply_notification = false;
+    let (controller, mut state, mut rx) = new_session(&io, cfg, 2);
+
+    // Changing the switch after upgrade must not affect the frozen session.
+    state.dispatch_config.reply_notification = true;
+    controller.maybe_inject_final_state(&mut state);
+    recv(&mut io.calls).await.home();
+    let msg = recv(&mut rx).await;
+    controller.handle_coordinated_message(&mut state, msg);
+
+    let send = recv(&mut io.calls).await;
+    assert_eq!(&send.args[..2], &["agent", "send"]);
+    send.respond(
+        0,
+        json!({"ok":true,"result":{"status":"accepted","receipt":{"requestId":"req-silent"}}}),
+    );
+
+    let done = recv(&mut rx).await;
+    controller.handle_coordinated_message(&mut state, done);
+    assert_eq!(recv(&mut io.hud).await.status, DispatchStatus::Sent);
+
+    tokio::task::yield_now().await;
+    assert!(
+        io.calls.try_recv().is_err(),
+        "must not start agent wait when reply_notification is off"
+    );
+    assert!(
+        io.notices.try_recv().is_err(),
+        "must not send reply/timeout/failed notification when reply_notification is off"
+    );
+}
+
+#[tokio::test]
+async fn reply_notification_off_still_notifies_late_unsent_failures() {
+    for (outcome, expected_fragment) in [
+        (DispatchStatus::FailOther, "Not sent."),
+        (DispatchStatus::Uncertain, "Not sure"),
+    ] {
+        let mut io = TestIo::new(false);
+        let mut cfg = config(TapTrigger::DoubleTap, TapTrigger::Off);
+        cfg.reply_notification = false;
+        let (controller, mut state, mut rx) = new_session(&io, cfg, 2);
+
+        controller.maybe_inject_final_state(&mut state);
+        recv(&mut io.calls).await.home();
+        let msg = recv(&mut rx).await;
+        controller.handle_coordinated_message(&mut state, msg);
+
+        let send = recv(&mut io.calls).await;
+        match outcome {
+            DispatchStatus::FailOther => {
+                send.respond(1, json!({"ok":false,"error":{"code":"refused"}}));
+            }
+            DispatchStatus::Uncertain => {
+                send.lost();
+            }
+            _ => unreachable!(),
+        }
+
+        // Simulate the user starting a new recording before the late receipt arrives.
+        state.is_recording = true;
+        let done = recv(&mut rx).await;
+        controller.handle_coordinated_message(&mut state, done);
+        let notice = recv(&mut io.notices).await;
+        assert!(
+            notice.contains(expected_fragment),
+            "expected late unsent notice containing {expected_fragment:?}, got {notice:?}"
+        );
+    }
 }

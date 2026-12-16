@@ -14,6 +14,7 @@ export interface DispatchConfig {
   aiDispatchTrigger: TapTrigger
   translationTrigger: TapTrigger
   target: BotTarget | null
+  replyNotification: boolean
 }
 
 export type TriggerOption = {
@@ -36,7 +37,8 @@ export function defaultDispatchConfig(): DispatchConfig {
   return {
     aiDispatchTrigger: 'off',
     translationTrigger: 'double_tap',
-    target: null
+    target: null,
+    replyNotification: false
   }
 }
 
@@ -44,7 +46,8 @@ function cloneConfig(config: DispatchConfig): DispatchConfig {
   return {
     aiDispatchTrigger: config.aiDispatchTrigger,
     translationTrigger: config.translationTrigger,
-    target: config.target ? { uuid: config.target.uuid, name: config.target.name } : null
+    target: config.target ? { uuid: config.target.uuid, name: config.target.name } : null,
+    replyNotification: Boolean(config.replyNotification)
   }
 }
 
@@ -83,6 +86,13 @@ export function buildBotTargetOptions(
     options.push({ label: savedTarget.name, value: savedTarget.uuid })
   }
   return options
+}
+
+export function isReplyNotifyDisabled(
+  config: DispatchConfig,
+  canEdit: boolean
+): boolean {
+  return !canEdit || config.aiDispatchTrigger === 'off' || config.target === null
 }
 
 export function isMultiTapActive(
@@ -223,6 +233,11 @@ export const useAiDispatchStore = defineStore('aiDispatch', () => {
     return save({ ...cloneConfig(config.value), target })
   }
 
+  function setReplyNotification(enabled: boolean): Promise<void> {
+    if (!canEdit.value) return Promise.resolve()
+    return save({ ...cloneConfig(config.value), replyNotification: enabled })
+  }
+
   return {
     config,
     bots,
@@ -236,7 +251,8 @@ export const useAiDispatchStore = defineStore('aiDispatch', () => {
     save,
     setTranslationTrigger,
     setAiDispatchTrigger,
-    setTarget
+    setTarget,
+    setReplyNotification
   }
 })
 

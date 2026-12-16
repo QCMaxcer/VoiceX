@@ -12,7 +12,10 @@ pub(crate) use config::ConfigFile;
 pub(crate) enum OutputTarget {
     #[default]
     Cursor,
-    AiDispatch(BotTarget),
+    AiDispatch {
+        bot: BotTarget,
+        reply_notification: bool,
+    },
 }
 
 use futures_util::FutureExt;
@@ -79,6 +82,7 @@ impl fmt::Debug for Submission {
 
 pub struct LookupResult {
     bot: BotTarget,
+    reply_notification: bool,
     chat: Result<orca::Chat, DispatchStatus>,
 }
 
@@ -101,6 +105,7 @@ impl LookupResult {
             let receipt = orca::start_send(service.executor.as_ref(), &chat, &text);
             (chat, receipt)
         });
+        let reply_notification = self.reply_notification;
         async move {
             let mut bot = self.bot.name;
             let mut destination = None;
@@ -108,7 +113,9 @@ impl LookupResult {
                 Ok((chat, receipt)) => match receipt.await {
                     Ok(request_id) => {
                         bot.clone_from(&chat.bot);
-                        service.follow(chat, request_id, text.clone(), locale.clone());
+                        if reply_notification {
+                            service.follow(chat, request_id, text.clone(), locale.clone());
+                        }
                         DispatchStatus::Sent
                     }
                     Err(status) => {
@@ -238,9 +245,13 @@ impl DispatchService {
         self.shutdown.cancel();
     }
 
-    pub(crate) async fn lookup(&self, bot: BotTarget) -> LookupResult {
+    pub(crate) async fn lookup(&self, bot: BotTarget, reply_notification: bool) -> LookupResult {
         let chat = orca::lookup(self.executor.as_ref(), &bot).await;
-        LookupResult { bot, chat }
+        LookupResult {
+            bot,
+            reply_notification,
+            chat,
+        }
     }
 
     pub(crate) async fn list_bots(&self) -> Result<Vec<BotTarget>, String> {

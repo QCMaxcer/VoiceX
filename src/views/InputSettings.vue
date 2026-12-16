@@ -6,6 +6,7 @@ import { NButton, NSelect, NInputNumber, NCheckbox, NSwitch, NTooltip, useMessag
 import { useI18n } from 'vue-i18n'
 import { useSetting, useSettingsStore, type AppSettings } from '../stores/settings'
 import {
+  applyMultiTapWindowMs,
   buildGestureLegend,
   buildTriggerOptions,
   isMultiTapActive,
@@ -97,8 +98,13 @@ const injectionOptions = computed(() => [
 const doubleTapWindowMs = computed({
   get: () => settingsStore.settings.doubleTapWindowMs,
   set: (v: number | null) => {
-    const value = Math.round(Math.max(250, Math.min(700, Number(v ?? 400))))
-    settingsStore.updateSetting('doubleTapWindowMs', value)
+    applyMultiTapWindowMs(
+      aiDispatchStore.config,
+      translationEnabled.value,
+      aiDispatchStore.loadStatus,
+      v,
+      ms => settingsStore.updateSetting('doubleTapWindowMs', ms)
+    )
   }
 })
 
@@ -106,11 +112,11 @@ const translationEnabled = useSetting('translationEnabled')
 
 // Mirrors multi-tap trigger availability in src-tauri/src/state.rs.
 const multiTapActive = computed(() =>
-  isMultiTapActive(aiDispatchStore.config, translationEnabled.value)
+  isMultiTapActive(aiDispatchStore.config, translationEnabled.value, aiDispatchStore.loadStatus)
 )
 
 const gestureLegend = computed(() =>
-  buildGestureLegend(aiDispatchStore.config, translationEnabled.value, t)
+  buildGestureLegend(aiDispatchStore.config, translationEnabled.value, t, aiDispatchStore.loadStatus)
 )
 
 const translationTriggerOptions = computed(() =>

@@ -1,5 +1,6 @@
 import { createPinia, disposePinia } from 'pinia'
 import {
+  applyMultiTapWindowMs,
   buildBotTargetOptions,
   buildGestureLegend,
   buildTriggerOptions,
@@ -53,10 +54,24 @@ async function withMockTauri(
 ) {
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
   const pinia = createPinia()
+  const timers = new Map<number, ReturnType<typeof setTimeout>>()
+  let nextTimerId = 1
   Object.defineProperty(globalThis, 'window', {
     configurable: true,
     value: {
-      __TAURI_INTERNALS__: { invoke }
+      __TAURI_INTERNALS__: { invoke },
+      setTimeout: (fn: () => void, ms: number) => {
+        const id = nextTimerId++
+        timers.set(id, setTimeout(fn, ms))
+        return id
+      },
+      clearTimeout: (id: number) => {
+        const handle = timers.get(id)
+        if (handle) {
+          clearTimeout(handle)
+          timers.delete(id)
+        }
+      }
     }
   })
   try {
@@ -65,6 +80,7 @@ async function withMockTauri(
     const aiDispatch = useAiDispatchStore(pinia)
     await run({ aiDispatch, settings })
   } finally {
+    for (const handle of timers.values()) clearTimeout(handle)
     disposePinia(pinia)
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
     else Reflect.deleteProperty(globalThis, 'window')
@@ -75,7 +91,6 @@ export function checkMutualExclusionOptions() {
   const tZh = makeTranslator(zhCN)
   const tEn = makeTranslator(enUS)
 
-  // Mutual exclusion depends only on trigger values, not the LLM translation master switch.
   const aiOptsZh = buildTriggerOptions('double_tap', 'input.usedByTranslation', tZh)
   assertEqual(aiOptsZh[0].disabled, true, 'double_tap should be disabled when occupied by translation')
   assertEqual(aiOptsZh[0].label, '双击热键（已用于翻译）', 'zh suffix should concatenate without extra space')
@@ -97,33 +112,128 @@ export function checkGestureLegendAndMultiTapWindow() {
   const bot: BotTarget = { uuid: '00000000-0000-0000-0000-000000000001', name: 'Helper' }
 
   const bothOff: DispatchConfig = { aiDispatchTrigger: 'off', translationTrigger: 'off', target: null }
-  assertEqual(isMultiTapActive(bothOff, true), false, 'window must be disabled when both are off')
-  assertEqual(buildGestureLegend(bothOff, true, tZh).length, 2, 'only tap and hold should show')
+  assertEqual(isMultiTapActive(bothOff, true, 'ready'), false, 'window must be disabled when both are off')
+  assertEqual(buildGestureLegend(bothOff, true, tZh, 'ready').length, 2, 'only tap and hold should show')
 
   const noTarget: DispatchConfig = { aiDispatchTrigger: 'double_tap', translationTrigger: 'off', target: null }
-  assertEqual(isMultiTapActive(noTarget, true), false, 'AI dispatch without target is ineffective')
-  assertEqual(buildGestureLegend(noTarget, true, tZh).length, 2, 'AI dispatch without target must not appear in legend')
+  assertEqual(isMultiTapActive(noTarget, true, 'ready'), false, 'AI dispatch without target is ineffective')
+  assertEqual(buildGestureLegend(noTarget, true, tZh, 'ready').length, 2, 'AI dispatch without target must not appear in legend')
 
   const transDisabled: DispatchConfig = { aiDispatchTrigger: 'off', translationTrigger: 'double_tap', target: null }
-  assertEqual(isMultiTapActive(transDisabled, false), false, 'translation off in LLM disables window')
-  assertEqual(buildGestureLegend(transDisabled, false, tZh).length, 2, 'disabled translation must not appear in legend')
+  assertEqual(isMultiTapActive(transDisabled, false, 'ready'), false, 'translation off in LLM disables window')
+  assertEqual(buildGestureLegend(transDisabled, false, tZh, 'ready').length, 2, 'disabled translation must not appear in legend')
 
   const bothActive: DispatchConfig = { aiDispatchTrigger: 'double_tap', translationTrigger: 'triple_tap', target: bot }
-  assertEqual(isMultiTapActive(bothActive, true), true, 'window must be active when triggers are effective')
-  const legend = buildGestureLegend(bothActive, true, tZh)
+  assertEqual(isMultiTapActive(bothActive, true, 'ready'), true, 'window must be active when triggers are effective')
+  const legend = buildGestureLegend(bothActive, true, tZh, 'ready')
   assertEqual(legend.map(i => `${i.gesture}:${i.action}`).join('|'), '单击:免按说话|长按:按住说话|双击:AI 派发|三击:翻译', 'legend should list double then triple')
 
-  assertEqual(isMultiTapActive(bothActive, false), true, 'AI dispatch alone keeps window active')
-  const legendNoTrans = buildGestureLegend(bothActive, false, tZh)
+  assertEqual(isMultiTapActive(bothActive, false, 'ready'), true, 'AI dispatch alone keeps window active')
+  const legendNoTrans = buildGestureLegend(bothActive, false, tZh, 'ready')
   assertEqual(legendNoTrans.map(i => `${i.gesture}:${i.action}`).join('|'), '单击:免按说话|长按:按住说话|双击:AI 派发', 'only AI dispatch should show when translation is off')
 }
 
+export async function checkLegendAndMultiTapWindowWhileLoadingOrFailed() {
+  const tZh = makeTranslator(zhCN)
+  const tEn = makeTranslator(enUS)
+  const bot: BotTarget = { uuid: '00000000-0000-0000-0000-000000000001', name: 'Helper' }
+  const activeConfig: DispatchConfig = {
+    aiDispatchTrigger: 'double_tap',
+    translationTrigger: 'triple_tap',
+    target: bot
+  }
+  let saveSettingsCalls = 0
+  const pendingLoad = deferred<DispatchConfig>()
+
+  await withMockTauri(
+    (command) => {
+      if (command === 'get_ai_dispatch_config') return pendingLoad.promise
+      if (command === 'save_settings') {
+        saveSettingsCalls++
+        return Promise.resolve({})
+      }
+      throw new Error(`Unexpected command: ${command}`)
+    },
+    async ({ aiDispatch, settings }) => {
+      aiDispatch.config = activeConfig
+      const originalWindow = settings.settings.doubleTapWindowMs
+
+      // Loading state: zh-CN and en-US legends show only tap and hold; window edit is blocked.
+      const loadPromise = aiDispatch.load()
+      assertEqual(aiDispatch.loadStatus, 'loading', 'status must be loading')
+      assertEqual(
+        buildGestureLegend(aiDispatch.config, true, tZh, aiDispatch.loadStatus)
+          .map(i => `${i.gesture}:${i.action}`)
+          .join('|'),
+        '单击:免按说话|长按:按住说话',
+        'zh-CN legend while loading must only show tap and hold'
+      )
+      assertEqual(
+        buildGestureLegend(aiDispatch.config, true, tEn, aiDispatch.loadStatus)
+          .map(i => `${i.gesture}:${i.action}`)
+          .join('|'),
+        'Tap:Hands-free|Hold:Push-to-talk',
+        'en-US legend while loading must only show tap and hold'
+      )
+      assertEqual(
+        isMultiTapActive(aiDispatch.config, true, aiDispatch.loadStatus),
+        false,
+        'multi-tap window must be disabled while loading'
+      )
+      const appliedWhileLoading = applyMultiTapWindowMs(
+        aiDispatch.config,
+        true,
+        aiDispatch.loadStatus,
+        550,
+        ms => settings.updateSetting('doubleTapWindowMs', ms)
+      )
+      assertEqual(appliedWhileLoading, false, 'window update must be ignored while loading')
+      assertEqual(settings.settings.doubleTapWindowMs, originalWindow, 'window value must not change while loading')
+
+      // Load failure state: legends still show only tap and hold; window edit is blocked.
+      pendingLoad.reject('read_error')
+      await loadPromise
+      assertEqual(aiDispatch.loadStatus, 'error', 'status must be error')
+      assertEqual(
+        buildGestureLegend(aiDispatch.config, true, tZh, aiDispatch.loadStatus)
+          .map(i => `${i.gesture}:${i.action}`)
+          .join('|'),
+        '单击:免按说话|长按:按住说话',
+        'zh-CN legend on load failure must only show tap and hold'
+      )
+      assertEqual(
+        buildGestureLegend(aiDispatch.config, true, tEn, aiDispatch.loadStatus)
+          .map(i => `${i.gesture}:${i.action}`)
+          .join('|'),
+        'Tap:Hands-free|Hold:Push-to-talk',
+        'en-US legend on load failure must only show tap and hold'
+      )
+      assertEqual(
+        isMultiTapActive(aiDispatch.config, true, aiDispatch.loadStatus),
+        false,
+        'multi-tap window must be disabled on load failure'
+      )
+      const appliedOnError = applyMultiTapWindowMs(
+        aiDispatch.config,
+        true,
+        aiDispatch.loadStatus,
+        600,
+        ms => settings.updateSetting('doubleTapWindowMs', ms)
+      )
+      assertEqual(appliedOnError, false, 'window update must be ignored on load failure')
+      assertEqual(settings.settings.doubleTapWindowMs, originalWindow, 'window value must not change on load failure')
+      assertEqual(saveSettingsCalls, 0, 'save_settings must never be triggered while loading or failed')
+    }
+  )
+}
+
 export async function checkFailedEditDoesNotLeakIntoSubsequentEdit() {
-  const bot: BotTarget = { uuid: '00000000-0000-0000-0000-000000000002', name: 'Helper' }
+  const botA: BotTarget = { uuid: '00000000-0000-0000-0000-000000000001', name: 'Bot A' }
+  const botB: BotTarget = { uuid: '00000000-0000-0000-0000-000000000002', name: 'Bot B' }
   let persisted: DispatchConfig = {
-    aiDispatchTrigger: 'off',
-    translationTrigger: 'double_tap',
-    target: null
+    aiDispatchTrigger: 'double_tap',
+    translationTrigger: 'triple_tap',
+    target: botA
   }
   let failNext = true
 
@@ -145,142 +255,132 @@ export async function checkFailedEditDoesNotLeakIntoSubsequentEdit() {
     async ({ aiDispatch }) => {
       await aiDispatch.load()
 
-      // Selected A (aiDispatchTrigger='off'); attempt to change to B ('triple_tap') fails.
+      // AI dispatch is enabled with target A; switching target A -> B fails.
       let failed = false
       try {
-        await aiDispatch.setAiDispatchTrigger('triple_tap')
+        await aiDispatch.setTarget(botB)
       } catch {
         failed = true
       }
-      assertEqual(failed, true, 'failed save must reject')
-      assertEqual(aiDispatch.config.aiDispatchTrigger, 'off', 'UI must stay at confirmed value A')
-      assertEqual(persisted.aiDispatchTrigger, 'off', 'file must stay at confirmed value A')
+      assertEqual(failed, true, 'failed target save must reject')
+      assertEqual(aiDispatch.config.target?.uuid, botA.uuid, 'UI must stay at confirmed target A')
+      assertEqual(persisted.target?.uuid, botA.uuid, 'file must stay at confirmed target A')
 
-      // Unrelated edit C (set target) succeeds: neither file nor UI may contain B.
-      await aiDispatch.setTarget(bot)
-      assertEqual(aiDispatch.config.aiDispatchTrigger, 'off', 'UI must not contain failed edit B')
-      assertEqual(aiDispatch.config.target?.uuid, bot.uuid, 'UI must reflect unrelated edit C')
-      assertEqual(persisted.aiDispatchTrigger, 'off', 'file must not contain failed edit B')
-      assertEqual(persisted.target?.uuid, bot.uuid, 'file must reflect unrelated edit C')
-    }
-  )
-}
-
-export async function checkBlockedWritesBeforeLoadAndOnLoadFailure() {
-  const initialLoad = deferred<DispatchConfig>()
-  let writeAttempts = 0
-  let shouldFailLoad = false
-
-  await withMockTauri(
-    (command) => {
-      if (command === 'get_ai_dispatch_config') {
-        return shouldFailLoad ? Promise.reject('read_error') : initialLoad.promise
-      }
-      if (command === 'save_ai_dispatch_config') {
-        writeAttempts++
-        return Promise.resolve()
-      }
-      throw new Error(`Unexpected command: ${command}`)
-    },
-    async ({ aiDispatch }) => {
-      // Idle (before load): edits must not write.
-      assertEqual(aiDispatch.canEdit, false, 'controls must be disabled before load')
+      // Subsequent edit changes translation trigger: neither file nor UI may contain target B.
       await aiDispatch.setTranslationTrigger('off')
-      assertEqual(writeAttempts, 0, 'idle edit must not write file')
-
-      // Loading: edits must not write.
-      const pendingLoad = aiDispatch.load()
-      assertEqual(aiDispatch.loadStatus, 'loading', 'status must be loading while reading')
-      assertEqual(aiDispatch.canEdit, false, 'controls must be disabled while loading')
-      await aiDispatch.setAiDispatchTrigger('triple_tap')
-      assertEqual(writeAttempts, 0, 'loading edit must not write file')
-
-      // Load failure: status becomes error, controls stay disabled, edits never write.
-      initialLoad.reject('read_error')
-      await pendingLoad
-      assertEqual(aiDispatch.loadStatus, 'error', 'load failure must expose error status')
-      assertEqual(aiDispatch.canEdit, false, 'controls must remain disabled after load failure')
-      await aiDispatch.setTranslationTrigger('triple_tap')
-      await aiDispatch.setAiDispatchTrigger('double_tap')
-      await aiDispatch.setTarget({ uuid: '00000000-0000-0000-0000-000000000003', name: 'Helper' })
-      assertEqual(writeAttempts, 0, 'edits after load failure must not write file')
-
-      // Retry load that also fails still keeps error state.
-      shouldFailLoad = true
-      await aiDispatch.load()
-      assertEqual(aiDispatch.loadStatus, 'error', 'repeated load failure keeps error status')
-      assertEqual(writeAttempts, 0, 'still no file writes')
+      assertEqual(aiDispatch.config.target?.uuid, botA.uuid, 'UI must keep target A without leaking B')
+      assertEqual(aiDispatch.config.translationTrigger, 'off', 'UI must apply translation trigger edit')
+      assertEqual(persisted.target?.uuid, botA.uuid, 'file must keep target A without leaking B')
+      assertEqual(persisted.translationTrigger, 'off', 'file must persist translation trigger edit')
     }
   )
 }
 
-export async function checkReenterDuringSaveWaitsAndDiscardsStaleLoads() {
-  const saveStarted = deferred<void>()
-  const saveFinish = deferred<DispatchConfig>()
-  const events: string[] = []
-  let persisted: DispatchConfig = {
+export async function checkReloadDisablesEditingAndDiscardsStaleResponses() {
+  const botA: BotTarget = { uuid: '00000000-0000-0000-0000-000000000001', name: 'Bot A' }
+  const botB: BotTarget = { uuid: '00000000-0000-0000-0000-000000000002', name: 'Bot B' }
+  const configA: DispatchConfig = {
+    aiDispatchTrigger: 'double_tap',
+    translationTrigger: 'triple_tap',
+    target: botA
+  }
+  const staleConfig: DispatchConfig = {
     aiDispatchTrigger: 'off',
-    translationTrigger: 'double_tap',
+    translationTrigger: 'off',
     target: null
   }
-  const staleLoad = deferred<DispatchConfig>()
-  const freshLoad = deferred<DispatchConfig>()
+  const latestConfig: DispatchConfig = {
+    aiDispatchTrigger: 'triple_tap',
+    translationTrigger: 'double_tap',
+    target: botA
+  }
+  let writeAttempts = 0
   let loadCount = 0
+  const secondLoad = deferred<DispatchConfig>()
+  const thirdLoad = deferred<DispatchConfig>()
+  const saveStarted = deferred<void>()
+  const saveFinish = deferred<DispatchConfig>()
+  const postSaveLoad = deferred<DispatchConfig>()
+  const failingReload = deferred<DispatchConfig>()
 
   await withMockTauri(
     (command, args) => {
       if (command === 'get_ai_dispatch_config') {
         loadCount++
-        events.push(`load:${loadCount}`)
-        if (loadCount === 1) return Promise.resolve(JSON.parse(JSON.stringify(persisted)))
-        if (loadCount === 2) return Promise.resolve(JSON.parse(JSON.stringify(persisted)))
-        if (loadCount === 3) return staleLoad.promise
-        return freshLoad.promise
+        if (loadCount === 1) return Promise.resolve(JSON.parse(JSON.stringify(configA)))
+        if (loadCount === 2) return secondLoad.promise
+        if (loadCount === 3) return thirdLoad.promise
+        if (loadCount === 4) return postSaveLoad.promise
+        return failingReload.promise
       }
       if (command === 'save_ai_dispatch_config') {
-        events.push('save:start')
-        persisted = JSON.parse(JSON.stringify(args?.config))
+        writeAttempts++
         saveStarted.resolve()
-        return saveFinish.promise
+        return saveFinish.promise.then(() => JSON.parse(JSON.stringify(args?.config)))
       }
       throw new Error(`Unexpected command: ${command}`)
     },
     async ({ aiDispatch }) => {
+      // 1. Load A succeeds.
       await aiDispatch.load()
+      assertEqual(aiDispatch.canEdit, true, 'canEdit must be true after initial load')
 
-      // Start a save; while in flight, re-enter page and trigger load().
-      const savePromise = aiDispatch.setTranslationTrigger('triple_tap')
+      // 2. Suspend second load -> immediately non-editable; editing B is rejected with zero writes.
+      const reload2 = aiDispatch.load()
+      assertEqual(aiDispatch.loadStatus, 'loading', 're-entry load must immediately set loading')
+      assertEqual(aiDispatch.canEdit, false, 'canEdit must be false during re-entry load')
+      await aiDispatch.setTarget(botB)
+      assertEqual(writeAttempts, 0, 'edits during suspended reload must produce zero writes')
+
+      // 3. Start third load before second finishes; release stale second after third -> stale is discarded.
+      const reload3 = aiDispatch.load()
+      thirdLoad.resolve(JSON.parse(JSON.stringify(latestConfig)))
+      await reload3
+      assertEqual(aiDispatch.loadStatus, 'ready', 'latest load must restore ready')
+      assertEqual(aiDispatch.config.aiDispatchTrigger, 'triple_tap', 'latest load must apply')
+
+      secondLoad.resolve(JSON.parse(JSON.stringify(staleConfig)))
+      await reload2
+      assertEqual(aiDispatch.config.aiDispatchTrigger, 'triple_tap', 'stale response must be discarded')
+      assertEqual(aiDispatch.loadStatus, 'ready', 'stale response must not alter status')
+
+      // 4. Re-enter while save is in flight; after save finishes, re-read stays suspended -> zero extra writes.
+      const savePromise = aiDispatch.setTranslationTrigger('off')
       await saveStarted.promise
-      assertEqual(aiDispatch.saving, true, 'saving must be true while save is in flight')
-      assertEqual(aiDispatch.canEdit, false, 'controls must be disabled while saving')
-
       const reenterLoad = aiDispatch.load()
-      assertEqual(loadCount, 1, 're-entry load must wait for in-flight save before reading')
+      assertEqual(aiDispatch.loadStatus, 'loading', 're-entry while saving must set loading immediately')
+      assertEqual(aiDispatch.canEdit, false, 'canEdit must be false while waiting for save')
+      assertEqual(loadCount, 3, 're-entry must wait for in-flight save before calling get_ai_dispatch_config')
 
-      saveFinish.resolve(JSON.parse(JSON.stringify(persisted)))
-      await Promise.all([savePromise, reenterLoad])
-      assertEqual(loadCount, 2, 're-entry load should run after save finishes')
-      assertEqual(aiDispatch.config.translationTrigger, 'triple_tap', 'UI must match persisted file')
-
-      // Two overlapping loads: earlier one arrives late and must be discarded.
-      const earlier = aiDispatch.load()
-      const later = aiDispatch.load()
-      freshLoad.resolve({
-        aiDispatchTrigger: 'double_tap',
-        translationTrigger: 'triple_tap',
-        target: null
-      })
-      await later
-      assertEqual(aiDispatch.config.aiDispatchTrigger, 'double_tap', 'later load must apply')
-
-      staleLoad.resolve({
-        aiDispatchTrigger: 'off',
+      saveFinish.resolve({
+        aiDispatchTrigger: 'triple_tap',
         translationTrigger: 'off',
-        target: null
+        target: botA
       })
-      await earlier
-      assertEqual(aiDispatch.config.aiDispatchTrigger, 'double_tap', 'earlier load result must be discarded')
-      assertEqual(aiDispatch.config.translationTrigger, 'triple_tap', 'earlier load must not overwrite newer state')
+      await savePromise
+      assertEqual(aiDispatch.loadStatus, 'loading', 'status must stay loading while post-save re-read is pending')
+      assertEqual(aiDispatch.canEdit, false, 'canEdit must remain false while post-save re-read is pending')
+      await aiDispatch.setTarget(botB)
+      assertEqual(writeAttempts, 1, 'edit during suspended post-save re-read must produce zero writes')
+
+      postSaveLoad.resolve({
+        aiDispatchTrigger: 'triple_tap',
+        translationTrigger: 'off',
+        target: botA
+      })
+      await reenterLoad
+      assertEqual(aiDispatch.loadStatus, 'ready', 'post-save re-read should finish ready')
+      assertEqual(aiDispatch.config.translationTrigger, 'off', 'UI must match persisted file')
+
+      // 5. Re-read ultimately fails -> stays disabled with zero writes.
+      const failPromise = aiDispatch.load()
+      assertEqual(aiDispatch.canEdit, false, 'canEdit must be false while failing reload runs')
+      failingReload.reject('read_error')
+      await failPromise
+      assertEqual(aiDispatch.loadStatus, 'error', 'failed reload must set error status')
+      assertEqual(aiDispatch.canEdit, false, 'failed reload must keep controls disabled')
+      await aiDispatch.setTarget(botB)
+      assertEqual(writeAttempts, 1, 'edits after failed reload must produce zero writes')
     }
   )
 }

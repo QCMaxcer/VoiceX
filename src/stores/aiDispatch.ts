@@ -85,21 +85,41 @@ export function buildBotTargetOptions(
   return options
 }
 
-export function isMultiTapActive(config: DispatchConfig, translationEnabled: boolean): boolean {
+export function isMultiTapActive(
+  config: DispatchConfig,
+  translationEnabled: boolean,
+  loadStatus: DispatchLoadStatus = 'ready'
+): boolean {
+  if (loadStatus !== 'ready') return false
   const translationActive = translationEnabled && config.translationTrigger !== 'off'
   const aiDispatchActive = config.target !== null && config.aiDispatchTrigger !== 'off'
   return translationActive || aiDispatchActive
 }
 
+export function applyMultiTapWindowMs(
+  config: DispatchConfig,
+  translationEnabled: boolean,
+  loadStatus: DispatchLoadStatus,
+  value: number | null,
+  write: (ms: number) => void
+): boolean {
+  if (!isMultiTapActive(config, translationEnabled, loadStatus)) return false
+  const clamped = Math.round(Math.max(250, Math.min(700, Number(value ?? 400))))
+  write(clamped)
+  return true
+}
+
 export function buildGestureLegend(
   config: DispatchConfig,
   translationEnabled: boolean,
-  t: (key: string) => string
+  t: (key: string) => string,
+  loadStatus: DispatchLoadStatus = 'ready'
 ): GestureLegendItem[] {
   const items: GestureLegendItem[] = [
     { gesture: t('input.gestureTap'), action: t('input.actionHandsFree') },
     { gesture: t('input.gestureHold'), action: t('input.actionPushToTalk') }
   ]
+  if (loadStatus !== 'ready') return items
   const effectiveTranslation: TapTrigger = translationEnabled ? config.translationTrigger : 'off'
   const effectiveAiDispatch: TapTrigger = config.target !== null ? config.aiDispatchTrigger : 'off'
 
@@ -134,12 +154,10 @@ export const useAiDispatchStore = defineStore('aiDispatch', () => {
 
   async function load(): Promise<void> {
     const requestId = ++loadRequestId
+    loadStatus.value = 'loading'
     if (inFlightSave) {
       await inFlightSave.catch(() => {})
       if (requestId !== loadRequestId) return
-    }
-    if (loadStatus.value !== 'ready') {
-      loadStatus.value = 'loading'
     }
     try {
       const remote = await invoke<DispatchConfig>('get_ai_dispatch_config')

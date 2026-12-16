@@ -1,5 +1,6 @@
 //! Application state machine
 
+use crate::ai_dispatch::{DispatchConfig, OutputTarget};
 use crate::asr::{AsrConfig, AsrFailure, AsrProviderType};
 use crate::commands::settings::{AppSettings, ReplacementRule};
 use crate::foreground_app::ForegroundAppInfo;
@@ -54,27 +55,7 @@ impl ProcessingIntent {
     }
 }
 
-/// Translation trigger mode
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TranslationTriggerMode {
-    Off,
-    DoubleTap,
-}
-
-impl Default for TranslationTriggerMode {
-    fn default() -> Self {
-        Self::DoubleTap
-    }
-}
-
-impl TranslationTriggerMode {
-    pub fn from_str(value: &str) -> Self {
-        match value {
-            "off" => Self::Off,
-            _ => Self::DoubleTap,
-        }
-    }
-}
+pub(crate) const UPGRADE_HOLD_MS: u64 = 300;
 
 /// Held only for the current dictation. Neither the settings nor their
 /// credentials belong in session messages, logs, or history.
@@ -89,6 +70,9 @@ pub struct AppState {
     pub session_state: HotkeySessionState,
     pub recording_style: Option<RecordingStyle>,
     pub intent: ProcessingIntent,
+    pub(crate) output_target: OutputTarget,
+    pub(crate) dispatch_committed: bool,
+    pub(crate) dispatch_notice_visible: bool,
     pub is_recording: bool,
     pub is_correcting: bool,
     pub transcript_text: String,
@@ -100,7 +84,8 @@ pub struct AppState {
     pub(crate) session_start: Option<Instant>,
     pub(crate) audio_capture_started: bool,
     pub(crate) audio_feedback: Option<crate::session::AudioFeedback>,
-    pub(crate) transcribe_prewarm_guard: Option<crate::asr::transcribe_local_client::ModelHoldGuard>,
+    pub(crate) transcribe_prewarm_guard:
+        Option<crate::asr::transcribe_local_client::ModelHoldGuard>,
     pub(crate) session_audio_path: Option<PathBuf>,
     pub(crate) session_refinement_audio_path: Option<PathBuf>,
     pub(crate) session_duration_ms: Option<u64>,
@@ -141,13 +126,15 @@ pub struct AppState {
 
     // Gesture/intent settings
     pub(crate) translation_enabled: bool,
-    pub(crate) translation_trigger_mode: TranslationTriggerMode,
+    pub(crate) dispatch_config: DispatchConfig,
     pub(crate) double_tap_window_ms: u64,
 
     // Gesture runtime
-    pub(crate) gesture_press_started_at: Option<Instant>,
-    pub(crate) double_tap_upgrade_deadline: Option<Instant>,
-    pub(crate) pending_translation_upgrade: bool,
+    gesture_press_started_at: Option<Instant>,
+    tap_upgrade_deadline: Option<Instant>,
+    tap_count: u8,
+    upgrade_press: bool,
+    gesture_generation: u64,
 }
 
 impl AppState {
@@ -156,6 +143,9 @@ impl AppState {
             session_state: HotkeySessionState::Idle,
             recording_style: None,
             intent: ProcessingIntent::Assistant,
+            output_target: OutputTarget::Cursor,
+            dispatch_committed: false,
+            dispatch_notice_visible: false,
             is_recording: false,
             is_correcting: false,
             transcript_text: String::new(),
@@ -198,11 +188,13 @@ impl AppState {
             replacement_rules: Vec::new(),
             compiled_replacement_rules: Arc::from([]),
             translation_enabled: true,
-            translation_trigger_mode: TranslationTriggerMode::DoubleTap,
+            dispatch_config: DispatchConfig::default(),
             double_tap_window_ms: 400,
             gesture_press_started_at: None,
-            double_tap_upgrade_deadline: None,
-            pending_translation_upgrade: false,
+            tap_upgrade_deadline: None,
+            tap_count: 0,
+            upgrade_press: false,
+            gesture_generation: 0,
         }
     }
 
@@ -221,8 +213,6 @@ impl AppState {
         self.hold_threshold_ms = u64::from(settings.hold_threshold_ms);
         self.max_recording_minutes = settings.max_recording_minutes;
         self.translation_enabled = settings.translation_enabled;
-        self.translation_trigger_mode =
-            TranslationTriggerMode::from_str(&settings.translation_trigger_mode);
         self.double_tap_window_ms = u64::from(settings.double_tap_window_ms);
         self.set_replacement_rules(&settings.replacement_rules);
         let asr = AsrConfig::from(settings.as_ref());
@@ -247,13 +237,14 @@ impl AppState {
     pub fn handle_hotkey_pressed_at(&mut self, now: Instant) {
         log::debug!("handle_hotkey_pressed: state={:?}", self.session_state);
 
-        if self.session_state == HotkeySessionState::Finalizing {
+        if self.session_state == HotkeySessionState::Finalizing || self.is_hotkey_down {
             log::debug!("Ignoring press during Finalizing");
             return;
         }
 
         self.is_hotkey_down = true;
         self.gesture_press_started_at = Some(now);
+        self.gesture_generation = self.gesture_generation.wrapping_add(1);
 
         match self.session_state {
             HotkeySessionState::Idle => {
@@ -262,7 +253,8 @@ impl AppState {
                 self.session_state = HotkeySessionState::Pending;
                 self.hands_free_stop_armed = false;
                 self.recording_style = None;
-                self.intent = ProcessingIntent::Assistant;
+                self.set_tap_mode(1);
+                self.tap_count = 1;
                 self.is_recording = true;
                 self.session_start = Some(now);
                 self.audio_capture_started = false;
@@ -279,8 +271,8 @@ impl AppState {
                 self.max_recording_countdown = None;
                 self.final_injected = false;
                 self.has_final_result = false;
-                self.double_tap_upgrade_deadline = None;
-                self.pending_translation_upgrade = false;
+                self.tap_upgrade_deadline = None;
+                self.upgrade_press = false;
                 self.asr_received_event = false;
                 self.asr_startup_retry_count = 0;
                 self.asr_reconnect_retry_count = 0;
@@ -293,12 +285,14 @@ impl AppState {
                 // TODO: Start recording and schedule hold threshold check
             }
             HotkeySessionState::HandsFree => {
-                if self.should_upgrade_to_translate(now) {
-                    self.pending_translation_upgrade = true;
-                    self.hands_free_stop_armed = false;
-                } else {
-                    self.pending_translation_upgrade = false;
-                    self.hands_free_stop_armed = true;
+                self.upgrade_press = self
+                    .tap_upgrade_deadline
+                    .take()
+                    .is_some_and(|end| now <= end);
+                self.hands_free_stop_armed = !self.upgrade_press;
+                if self.upgrade_press {
+                    self.tap_count += 1;
+                    self.set_tap_mode(self.tap_count);
                 }
             }
             _ => {}
@@ -311,79 +305,91 @@ impl AppState {
     }
 
     pub fn handle_hotkey_released_at(&mut self, now: Instant) {
-        log::debug!("handle_hotkey_released: state={:?}", self.session_state);
-
+        if !self.is_hotkey_down {
+            return;
+        }
         self.is_hotkey_down = false;
-        let press_duration_ms = self
-            .gesture_press_started_at
-            .take()
-            .map(|start| now.saturating_duration_since(start).as_millis() as u64)
-            .unwrap_or(0);
-
+        let elapsed = now
+            .saturating_duration_since(self.gesture_press_started_at.take().expect("active press"));
         match self.session_state {
-            HotkeySessionState::Pending => {
-                // Short press -> Hands-free mode
-                self.transition_to_hands_free(now);
-            }
-            HotkeySessionState::PushToTalk => {
-                self.transition_to_finalizing();
-            }
-            HotkeySessionState::HandsFree => {
-                if self.pending_translation_upgrade {
-                    let is_short_press = press_duration_ms < self.hold_threshold_ms;
-                    if is_short_press {
-                        self.intent = ProcessingIntent::TranslateEn;
-                        self.pending_translation_upgrade = false;
-                        self.hands_free_stop_armed = false;
-                        self.double_tap_upgrade_deadline = None;
-                        return;
-                    }
-                    self.pending_translation_upgrade = false;
-                    // Fallback: a long second press inside the double-tap window
-                    // should behave like a normal stop, not a no-op.
-                    self.hands_free_stop_armed = true;
-                }
-
-                if self.hands_free_stop_armed {
+            HotkeySessionState::Pending => self.transition_to_hands_free(now),
+            HotkeySessionState::HandsFree | HotkeySessionState::PushToTalk
+                if self.upgrade_press =>
+            {
+                if elapsed >= Duration::from_millis(UPGRADE_HOLD_MS) {
+                    self.recording_style = Some(RecordingStyle::PushToTalk);
                     self.transition_to_finalizing();
                 } else {
-                    self.hands_free_stop_armed = false;
+                    self.transition_to_hands_free(now);
                 }
+            }
+            HotkeySessionState::PushToTalk => self.transition_to_finalizing(),
+            HotkeySessionState::HandsFree if self.hands_free_stop_armed => {
+                self.transition_to_finalizing()
             }
             _ => {}
         }
     }
 
-    /// Called when hold threshold is reached (long press)
     pub fn on_hold_threshold_reached(&mut self) {
         if self.session_state == HotkeySessionState::Pending && self.is_hotkey_down {
-            self.transition_to_push_to_talk();
+            self.show_push_to_talk();
         }
     }
 
-    fn transition_to_push_to_talk(&mut self) {
-        log::info!("Transitioning to PushToTalk mode");
+    pub(crate) fn upgrade_hold_generation(&self) -> Option<u64> {
+        (self.upgrade_press && self.is_hotkey_down).then_some(self.gesture_generation)
+    }
+
+    pub(crate) fn on_upgrade_hold(&mut self, generation: u64) -> bool {
+        if self.upgrade_hold_generation() != Some(generation) {
+            return false;
+        }
+        self.show_push_to_talk();
+        true
+    }
+
+    fn show_push_to_talk(&mut self) {
         self.session_state = HotkeySessionState::PushToTalk;
         self.recording_style = Some(RecordingStyle::PushToTalk);
-        self.hands_free_stop_armed = false;
-        self.pending_translation_upgrade = false;
-        self.double_tap_upgrade_deadline = None;
-        self.is_recording = true;
+    }
+
+    fn translation_count(&self) -> u8 {
+        if self.translation_enabled {
+            self.dispatch_config.translation_trigger.count()
+        } else {
+            0
+        }
+    }
+
+    fn set_tap_mode(&mut self, count: u8) {
+        (self.intent, self.output_target) = if let Some(bot) = self
+            .dispatch_config
+            .target
+            .as_ref()
+            .filter(|_| self.dispatch_config.ai_dispatch_trigger.count() == count && count > 0)
+        {
+            (
+                ProcessingIntent::Assistant,
+                OutputTarget::AiDispatch(bot.clone()),
+            )
+        } else if count == self.translation_count() && count > 0 {
+            (ProcessingIntent::TranslateEn, OutputTarget::Cursor)
+        } else {
+            (ProcessingIntent::Assistant, OutputTarget::Cursor)
+        };
     }
 
     fn transition_to_hands_free(&mut self, now: Instant) {
-        log::info!("Transitioning to HandsFree mode");
         self.session_state = HotkeySessionState::HandsFree;
         self.recording_style = Some(RecordingStyle::HandsFree);
         self.hands_free_stop_armed = false;
-        self.pending_translation_upgrade = false;
-        if self.can_open_double_tap_window() {
-            self.double_tap_upgrade_deadline =
-                Some(now + Duration::from_millis(self.double_tap_window_ms));
-        } else {
-            self.double_tap_upgrade_deadline = None;
-        }
-        // TODO: Schedule max recording timeout
+        self.upgrade_press = false;
+        let last_bound = self
+            .translation_count()
+            .max(self.dispatch_config.dispatch_count());
+        self.tap_upgrade_deadline = (last_bound > self.tap_count && self.double_tap_window_ms > 0)
+            .then(|| now + Duration::from_millis(self.double_tap_window_ms));
     }
 
     pub fn transition_to_finalizing(&mut self) {
@@ -391,38 +397,19 @@ impl AppState {
         self.session_state = HotkeySessionState::Finalizing;
         self.is_hotkey_down = false;
         self.hands_free_stop_armed = false;
-        self.pending_translation_upgrade = false;
-        self.double_tap_upgrade_deadline = None;
+        self.upgrade_press = false;
+        self.tap_upgrade_deadline = None;
         self.is_recording = false;
         self.max_recording_countdown = None;
-        // TODO: Stop recording
-    }
-
-    fn should_upgrade_to_translate(&self, now: Instant) -> bool {
-        if !self.can_open_double_tap_window() {
-            return false;
-        }
-        if self.intent != ProcessingIntent::Assistant {
-            return false;
-        }
-
-        match self.double_tap_upgrade_deadline {
-            Some(deadline) => now <= deadline,
-            None => false,
-        }
-    }
-
-    fn can_open_double_tap_window(&self) -> bool {
-        self.translation_enabled
-            && self.translation_trigger_mode == TranslationTriggerMode::DoubleTap
-            && self.double_tap_window_ms > 0
     }
 
     /// Reset to idle state
     pub fn reset(&mut self) {
         self.session_state = HotkeySessionState::Idle;
         self.recording_style = None;
-        self.intent = ProcessingIntent::Assistant;
+        self.set_tap_mode(0);
+        self.dispatch_committed = false;
+        self.dispatch_notice_visible = false;
         self.is_recording = false;
         self.is_correcting = false;
         self.transcript_text.clear();
@@ -461,8 +448,9 @@ impl AppState {
         self.refinement_fallback_notice = None;
         self.active_asr_refinement_provider = None;
         self.gesture_press_started_at = None;
-        self.double_tap_upgrade_deadline = None;
-        self.pending_translation_upgrade = false;
+        self.tap_upgrade_deadline = None;
+        self.tap_count = 0;
+        self.upgrade_press = false;
     }
 }
 
@@ -475,6 +463,7 @@ impl Default for AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai_dispatch::{BotTarget, TapTrigger};
 
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
@@ -487,7 +476,10 @@ mod tests {
         state.handle_hotkey_pressed_at(t);
         let first = (state.session_id.unwrap(), state.session_record_id.unwrap());
         state.handle_hotkey_pressed_at(t + ms(10));
-        assert_eq!((state.session_id.unwrap(), state.session_record_id.unwrap()), first);
+        assert_eq!(
+            (state.session_id.unwrap(), state.session_record_id.unwrap()),
+            first
+        );
         state.reset();
         assert!(state.session_id.is_none() && state.session_record_id.is_none());
         state.handle_hotkey_pressed_at(t + ms(20));
@@ -557,7 +549,7 @@ mod tests {
     #[test]
     fn translation_trigger_off_treats_second_tap_as_stop() {
         let mut state = AppState::new();
-        state.translation_trigger_mode = TranslationTriggerMode::Off;
+        state.dispatch_config.translation_trigger = TapTrigger::Off;
         let t0 = Instant::now();
 
         state.handle_hotkey_pressed_at(t0);
@@ -571,18 +563,19 @@ mod tests {
     }
 
     #[test]
-    fn long_second_press_in_upgrade_window_falls_back_to_stop() {
+    fn long_second_press_in_upgrade_window_finalizes_upgraded_mode() {
         let mut state = AppState::new();
+        state.dispatch_config.translation_trigger = TapTrigger::DoubleTap;
         let t0 = Instant::now();
-
         state.handle_hotkey_pressed_at(t0);
         state.handle_hotkey_released_at(t0 + ms(80));
         assert_eq!(state.session_state, HotkeySessionState::HandsFree);
         assert_eq!(state.intent, ProcessingIntent::Assistant);
 
-        // Second press happens inside double-tap window but lasts longer than hold threshold.
+        // The second press upgrades before release and holds the upgraded mode.
         state.handle_hotkey_pressed_at(t0 + ms(220));
-        state.handle_hotkey_released_at(t0 + ms(1450));
+        assert_eq!(state.intent, ProcessingIntent::TranslateEn);
+        state.handle_hotkey_released_at(t0 + ms(520));
 
         assert_eq!(state.session_state, HotkeySessionState::Finalizing);
     }
@@ -604,6 +597,7 @@ mod tests {
     #[test]
     fn third_tap_after_translation_upgrade_stops_hands_free() {
         let mut state = AppState::new();
+        state.dispatch_config.translation_trigger = TapTrigger::DoubleTap;
         let t0 = Instant::now();
 
         state.handle_hotkey_pressed_at(t0);
@@ -620,5 +614,122 @@ mod tests {
 
         assert_eq!(state.session_state, HotkeySessionState::Finalizing);
         assert!(!state.is_recording);
+    }
+
+    fn target() -> BotTarget {
+        BotTarget {
+            uuid: uuid::Uuid::new_v4(),
+            name: uuid::Uuid::new_v4().simple().to_string(),
+        }
+    }
+
+    #[test]
+    fn deadline_is_inclusive_and_rolls_forward_after_each_short_tap() {
+        for (offset, upgrades) in [(399, true), (400, true), (401, false)] {
+            let mut state = AppState::new();
+            state.dispatch_config = DispatchConfig {
+                ai_dispatch_trigger: TapTrigger::DoubleTap,
+                translation_trigger: TapTrigger::TripleTap,
+                target: Some(target()),
+            };
+            let t = Instant::now();
+            state.handle_hotkey_pressed_at(t);
+            state.handle_hotkey_released_at(t + ms(50));
+            let second = t + ms(50 + offset);
+            state.handle_hotkey_pressed_at(second);
+            assert_eq!(
+                matches!(state.output_target, OutputTarget::AiDispatch(_)),
+                upgrades
+            );
+            let release = second + ms(20);
+            state.handle_hotkey_released_at(release);
+            if upgrades {
+                state.handle_hotkey_pressed_at(release + ms(400));
+                assert_eq!(
+                    (state.intent, &state.output_target),
+                    (ProcessingIntent::TranslateEn, &OutputTarget::Cursor)
+                );
+            } else {
+                assert_eq!(state.session_state, HotkeySessionState::Finalizing);
+            }
+        }
+    }
+
+    #[test]
+    fn hook_times_decide_upgrade_hold_even_when_timer_arrives_out_of_order() {
+        for (duration, timer_first) in [(299, false), (299, true), (300, false), (300, true)] {
+            let mut state = AppState::new();
+            state.dispatch_config.translation_trigger = TapTrigger::TripleTap;
+            // Both Hook messages have already been queued for seconds.
+            let t = Instant::now() - ms(5000);
+            state.handle_hotkey_pressed_at(t);
+            state.handle_hotkey_released_at(t + ms(50));
+            state.handle_hotkey_pressed_at(t + ms(100));
+            let older = state.upgrade_hold_generation().unwrap();
+            if timer_first {
+                assert!(state.on_upgrade_hold(older));
+                assert_eq!(state.recording_style, Some(RecordingStyle::PushToTalk));
+            }
+            state.handle_hotkey_released_at(t + ms(100 + duration));
+            assert_eq!(
+                (state.intent, &state.output_target),
+                (ProcessingIntent::Assistant, &OutputTarget::Cursor)
+            );
+            assert!(!state.on_upgrade_hold(older));
+            if duration == 300 {
+                assert_eq!(state.session_state, HotkeySessionState::Finalizing);
+                assert_eq!(state.recording_style, Some(RecordingStyle::PushToTalk));
+                assert!(state.tap_upgrade_deadline.is_none());
+            } else {
+                assert_eq!(state.session_state, HotkeySessionState::HandsFree);
+                state.handle_hotkey_pressed_at(t + ms(430));
+                assert!(!state.on_upgrade_hold(older));
+                assert_eq!(state.recording_style, Some(RecordingStyle::HandsFree));
+                assert_eq!(state.intent, ProcessingIntent::TranslateEn);
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_target_is_frozen_at_upgrade_and_cleared_on_reset() {
+        let mut state = AppState::new();
+        let frozen = target();
+        state.dispatch_config = DispatchConfig {
+            ai_dispatch_trigger: TapTrigger::DoubleTap,
+            translation_trigger: TapTrigger::Off,
+            target: Some(frozen.clone()),
+        };
+        let t = Instant::now();
+        state.handle_hotkey_pressed_at(t);
+        state.handle_hotkey_released_at(t + ms(10));
+        state.handle_hotkey_pressed_at(t + ms(20));
+        let old_timer = state.upgrade_hold_generation().unwrap();
+        state.dispatch_config.target = Some(target());
+        state.handle_hotkey_released_at(t + ms(320));
+        assert_eq!(state.output_target, OutputTarget::AiDispatch(frozen));
+        state.reset();
+        state.handle_hotkey_pressed_at(t + ms(500));
+        assert_eq!(
+            (state.intent, &state.output_target),
+            (ProcessingIntent::Assistant, &OutputTarget::Cursor)
+        );
+        assert!(!state.on_upgrade_hold(old_timer));
+    }
+
+    #[test]
+    fn unselected_dispatch_does_not_open_an_upgrade_window() {
+        let mut state = AppState::new();
+        state.dispatch_config = DispatchConfig {
+            ai_dispatch_trigger: TapTrigger::DoubleTap,
+            translation_trigger: TapTrigger::Off,
+            target: None,
+        };
+        let t = Instant::now();
+        state.handle_hotkey_pressed_at(t);
+        state.handle_hotkey_released_at(t + ms(10));
+        state.handle_hotkey_pressed_at(t + ms(20));
+        state.handle_hotkey_released_at(t + ms(30));
+        assert_eq!(state.session_state, HotkeySessionState::Finalizing);
+        assert_eq!(state.output_target, OutputTarget::Cursor);
     }
 }

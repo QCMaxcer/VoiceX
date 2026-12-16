@@ -8,7 +8,7 @@ use std::{
         Arc, Mutex, TryLockError,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rdev::{Event, EventType, Key};
@@ -29,8 +29,8 @@ use recording::{HotkeyError, Recorder};
 #[derive(Debug)]
 enum HookEvent {
     RecordComplete(u64, HotkeyConfiguration),
-    Pressed(HotkeyConfiguration),
-    Released(HotkeyConfiguration),
+    Pressed(HotkeyConfiguration, Instant),
+    Released(HotkeyConfiguration, Instant),
     EscapePressed,
     /// Selected-text reading hotkey. There is still exactly one system-level
     /// listener; every reading action is a branch inside it.
@@ -451,15 +451,15 @@ impl HotkeyManager {
                 while let Ok(event) = hook_rx.recv() {
                     match event {
                         HookEvent::RecordComplete(id, cfg) => worker_recorder.complete(id, cfg),
-                        HookEvent::Pressed(cfg) => {
+                        HookEvent::Pressed(cfg, at) => {
                             if let Some(handler) = worker_session.as_ref() {
-                                handler.send(SessionMessage::HotkeyPressed);
+                                handler.send(SessionMessage::HotkeyPressed { at });
                             }
                             let _ = worker_app.emit("hotkey:pressed", cfg.display_string());
                         }
-                        HookEvent::Released(cfg) => {
+                        HookEvent::Released(cfg, at) => {
                             if let Some(handler) = worker_session.as_ref() {
-                                handler.send(SessionMessage::HotkeyReleased);
+                                handler.send(SessionMessage::HotkeyReleased { at });
                             }
                             let _ = worker_app.emit("hotkey:released", cfg.display_string());
                         }
@@ -564,6 +564,7 @@ impl HotkeyManager {
 
             // Use grab so we can optionally swallow the active hotkey from the system (e.g., IME).
             let callback = move |event: Event| -> Option<Event> {
+                let at = Instant::now();
                 // Our own menu mask key passes straight through: it exists to
                 // reach the system, and it must not touch the modifier state,
                 // match a binding, or be captured while recording one.
@@ -774,7 +775,7 @@ impl HotkeyManager {
                                     {
                                         let _ = hook_tx.send(HookEvent::DictationTakesOver);
                                     }
-                                    let _ = hook_tx.send(HookEvent::Pressed(cfg));
+                                    let _ = hook_tx.send(HookEvent::Pressed(cfg, at));
                                 }
                                 suppress = true;
                             } else if recording == 0 {
@@ -830,7 +831,7 @@ impl HotkeyManager {
                                 if recording == 0 {
                                     if was_pressed {
                                         if let Some(cfg) = cfg_opt {
-                                            let _ = hook_tx.send(HookEvent::Released(cfg));
+                                            let _ = hook_tx.send(HookEvent::Released(cfg, at));
                                         }
                                     }
                                 }

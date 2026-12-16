@@ -1,4 +1,7 @@
-use crate::session::{InjectionOutcome, ASR_FINAL_WAIT_MS};
+use crate::ai_dispatch::{DispatchNotice, DispatchStatus, FinalText};
+use crate::session::{
+    InjectionOutcome, ASR_FINAL_WAIT_MS, ERROR_HIDE_DELAY_MS, FINALIZE_HIDE_DELAY_MS,
+};
 use crate::state::{AppState, HotkeySessionState, ProcessingIntent, RecordingStyle};
 
 use super::super::SessionController;
@@ -18,45 +21,26 @@ impl SessionController {
         outcome: InjectionOutcome,
         target_app: Option<crate::foreground_app::TargetAppIdentity>,
     ) {
-        state.final_injected = true;
-        state.injection_in_progress = false;
-
         let effective_target_app = if outcome == InjectionOutcome::Dispatched {
             target_app.filter(|app| !app.is_self)
         } else {
             None
         };
 
-        let resolved_mode = crate::services::history_service::HistoryService::resolve_mode(
-            intent,
-            recording_style,
-            corrected,
-        );
-
-        let history = crate::services::history_service::HistoryService::new();
-        let _ = history.persist_with_id(
-            *state.session_record_id.get_or_insert_with(uuid::Uuid::new_v4),
-            text,
-            original_for_history,
-            corrected,
-            llm_invoked,
-            resolved_mode,
-            duration_ms,
-            audio_path,
-            state.session_asr_model_name.clone(),
-            crate::services::history_service::HistoryService::llm_model_for_record(
+        self.persist_final_text(
+            state,
+            FinalText {
+                text,
+                original: original_for_history,
+                corrected,
                 llm_invoked,
-                state.session_llm_model_name.clone(),
-            ),
+                recording_style,
+                duration_ms,
+                audio_path,
+                intent,
+            },
             effective_target_app,
-            self.app_handle(),
         );
-
-        // The audio path has been handed off to history persistence; clear state so that
-        // the safety-net discard in hide_hud_and_reset_state does not remove a file that
-        // is now tracked by the database.
-        state.session_audio_path = None;
-        self.discard_session_refinement_audio_file(state, "refinement_complete");
 
         if state.session_state == HotkeySessionState::Finalizing {
             let notice = if outcome == InjectionOutcome::Dispatched {
@@ -72,6 +56,83 @@ impl SessionController {
         } else if outcome.failure_notice().is_some() {
             log::warn!("Injection failed after its session moved on; nothing to report it on");
         }
+    }
+
+    pub(in crate::session) fn handle_dispatch_done_state(
+        &self,
+        state: &mut AppState,
+        final_text: FinalText,
+        notice: DispatchNotice,
+    ) {
+        self.persist_final_text(state, final_text, None);
+        state.dispatch_notice_visible = true;
+        self.cancel_audio_level_task();
+        if let Some(hud) = self.hud_service() {
+            hud.emit_dispatch_notice(&notice);
+        }
+        let delay = if notice.status == DispatchStatus::Sent {
+            FINALIZE_HIDE_DELAY_MS
+        } else {
+            ERROR_HIDE_DELAY_MS
+        };
+        self.schedule_cleanup(
+            delay,
+            crate::session::SessionMessage::FinalizeHideReady {
+                audio_epoch: self.current_audio_epoch(),
+            },
+        );
+    }
+
+    fn persist_final_text(
+        &self,
+        state: &mut AppState,
+        final_text: FinalText,
+        target_app: Option<crate::foreground_app::TargetAppIdentity>,
+    ) {
+        state.final_injected = true;
+        state.injection_in_progress = false;
+        let FinalText {
+            text,
+            original,
+            corrected,
+            llm_invoked,
+            recording_style,
+            duration_ms,
+            audio_path,
+            intent,
+        } = final_text;
+        let resolved_mode = crate::services::history_service::HistoryService::resolve_mode(
+            intent,
+            recording_style,
+            corrected,
+        );
+
+        let history = crate::services::history_service::HistoryService::new();
+        let _ = history.persist_with_id(
+            *state
+                .session_record_id
+                .get_or_insert_with(uuid::Uuid::new_v4),
+            text,
+            original,
+            corrected,
+            llm_invoked,
+            resolved_mode,
+            duration_ms,
+            audio_path,
+            state.session_asr_model_name.clone(),
+            crate::services::history_service::HistoryService::llm_model_for_record(
+                llm_invoked,
+                state.session_llm_model_name.clone(),
+            ),
+            target_app,
+            self.app_handle(),
+        );
+
+        // The audio path has been handed off to history persistence; clear state so that
+        // the safety-net discard in hide_hud_and_reset_state does not remove a file that
+        // is now tracked by the database.
+        state.session_audio_path = None;
+        self.discard_session_refinement_audio_file(state, "refinement_complete");
     }
 
     /// History already owns the recording. Keep the final notice readable

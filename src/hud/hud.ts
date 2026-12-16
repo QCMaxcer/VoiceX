@@ -89,6 +89,10 @@ let lastLevelAt = 0;
 let openingSilenceDevice: string | null = null;
 // Independent of the transcript, which can still update while a notice is visible.
 let currentErrorMessage = "";
+type DispatchNoticeKey = "dispatchSent" | "dispatchFailOrca" | "dispatchFailBot" | "dispatchFailOther" | "dispatchUncertain";
+type DispatchNotice = { key: DispatchNoticeKey; bot: string; copied: boolean };
+let dispatchTarget: string | null = null;
+let dispatchNotice: DispatchNotice | null = null;
 let currentIntent: "assistant" | "translate_en" = "assistant";
 /// Fixed for a session by the backend: the window is sized to match.
 let hudPresentation: "stream" | "batch" | "compact_read" | "caption" = "stream";
@@ -254,7 +258,7 @@ function fitText(text: string): string {
   if (!text) return text;
   const measureEl = getTextMeasureEl();
   const maxHeight = textAreaLineHeight * maxLines() + 1;
-  const batch = hudPresentation === "batch" && currentMode !== "error";
+  const batch = hudPresentation === "batch" && currentMode !== "error" && !dispatchNotice;
   if (batch) text = text.replace(/\s+/gu, " ");
   measureEl.textContent = text;
   if (measureEl.scrollHeight <= maxHeight) return text;
@@ -278,7 +282,7 @@ function fitText(text: string): string {
     const line = textAreaLineHeight + 1;
     return fitEdge(true, line) + "\n" + fitEdge(false, line);
   }
-  return fitEdge(currentMode === "error", maxHeight);
+  return fitEdge(currentMode === "error" || !!dispatchNotice, maxHeight);
 }
 
 window.addEventListener("resize", () => {
@@ -354,6 +358,11 @@ const errorCodeMessages: Record<string, HudMessageKey> = {
   clipboard_concealed: "readingClipboardConcealed",
   clipboard_unavailable: "readingClipboardUnavailable",
 };
+
+function dispatchNoticeText(notice: DispatchNotice) {
+  const copy = notice.copied ? (currentLocale === "en-US" ? " " : "") + t("dispatchCopiedSuffix") : "";
+  return t(notice.key).replace("{bot}", () => notice.bot) + copy;
+}
 
 function errorText() {
   const overLimit = /^summary_limit:(\d+):(\d+)$/.exec(currentErrorMessage);
@@ -750,13 +759,14 @@ function updateBatchPreview(hasText: boolean) {
 function renderTranscript() {
   const showError = currentMode === "error";
   // Trim caption punctuation before measuring the displayed text.
-  const rawText = showError ? errorText()
+  const rawText = dispatchNotice ? dispatchNoticeText(dispatchNotice)
+    : showError ? errorText()
     : isCaptionMode() ? trimCaptionPunctuation(captionText)
     : partialText || lastNonEmptyText;
   // Only dictation has words still in flux; during post-recording refinement
   // the entire streaming draft dims evenly as a single provisional snapshot.
   const pendingLength =
-    hudPresentation !== "stream" || showError || currentMode === "refining"
+    hudPresentation !== "stream" || showError || dispatchNotice || currentMode === "refining"
       ? 0
       : partialText
         ? partialText.length - partialCommitted
@@ -773,7 +783,7 @@ function renderTranscript() {
     showIcon("mic");
     silenceDevice.textContent = openingSilenceDevice;
   }
-  const hideText = compactRead || showSilence || (hudPresentation === "batch" && !batchPreviewVisible && !showError);
+  const hideText = compactRead || showSilence || (hudPresentation === "batch" && !batchPreviewVisible && !showError && !dispatchNotice);
   setLayoutMode(compactRead, !hideText && !!rawText);
   if (hideText) {
     setTextAreaContent("", false);
@@ -999,6 +1009,7 @@ function renderIntentChip() {
   if (!intentChip) return;
 
   if (isReadingMode()) {
+    intentChip.classList.remove("dispatch");
     document.body.classList.remove("translate-intent");
     if (currentMode === "reading_speak") {
       intentChip.textContent = "";
@@ -1020,8 +1031,10 @@ function renderIntentChip() {
     return;
   }
 
-  intentChip.textContent = "";
+  intentChip.textContent = dispatchTarget && !dispatchNotice
+    ? t("dispatchChip").replace("{bot}", () => dispatchTarget ?? "") : "";
   intentChip.classList.remove("translate");
+  intentChip.classList.toggle("dispatch", !!dispatchTarget && !dispatchNotice);
   document.body.classList.toggle("translate-intent", currentIntent === "translate_en");
 }
 
@@ -1117,6 +1130,21 @@ async function initListeners() {
 
   await add("state:intent", (event: { payload?: { intent?: string } }) => {
     updateIntent(event.payload?.intent);
+  });
+
+  await add<{ bot: string | null }>("state:dispatch_target", ({ payload }) => {
+    dispatchTarget = payload.bot;
+    renderIntentChip();
+    renderTranscript();
+  });
+
+  await add<DispatchNotice | null>("state:dispatch_notice", ({ payload }) => {
+    const clearError = dispatchNotice && !payload && currentMode === "error";
+    dispatchNotice = payload;
+    if (payload) updateStatus(payload.key === "dispatchSent" ? "idle" : "error");
+    else if (clearError) updateStatus("idle");
+    renderIntentChip();
+    renderTranscript();
   });
 
   await add("state:error", (event: { payload?: { message?: string } }) => {

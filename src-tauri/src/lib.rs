@@ -2,6 +2,7 @@
 //!
 //! This is the main library module that exports all functionality to Tauri.
 
+mod ai_dispatch;
 pub mod app_icons;
 pub mod asr;
 pub mod audio;
@@ -220,6 +221,12 @@ pub fn init_app(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    app.manage(ai_dispatch::ConfigFile::initialize(
+        &app_data_dir,
+        &persisted_settings.translation_trigger_mode,
+    )?);
+    app.manage(ai_dispatch::DispatchService::desktop(app.handle())?);
+
     let sync_v2_service: tauri::State<'_, sync_v2::engine::SyncV2Service> = app.state();
     sync_v2_service.init(app.handle(), app_data_dir.clone());
     sync_v2_service.start_if_active();
@@ -338,7 +345,8 @@ pub fn run() {
         // Prevent Tauri from capturing DeviceEvent on Windows, which would
         // interfere with rdev's low-level keyboard hook when the main window is focused.
         .device_event_filter(tauri::DeviceEventFilter::Always)
-        .plugin(tauri_plugin_opener::init());
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init());
     #[cfg(target_os = "macos")]
     {
         // Keep silent login launches from stealing focus during AppKit startup;
@@ -572,6 +580,9 @@ pub fn run() {
                 tray::show_main_window(app);
             }
             tauri::RunEvent::Exit => {
+                if let Some(dispatch) = app.try_state::<ai_dispatch::DispatchService>() {
+                    dispatch.shutdown();
+                }
                 // Release cached local ASR / VAD models before process exit so
                 // ggml-metal static destructors do not assert on live Metal buffers.
                 asr::transcribe_local_client::shutdown_before_exit();

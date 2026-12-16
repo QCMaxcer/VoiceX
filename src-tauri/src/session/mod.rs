@@ -20,6 +20,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    ai_dispatch::{DispatchService, OutputTarget},
     services::{
         audio_manager::AudioManager, countdown_service::CountdownService, hud_service::HudService,
     },
@@ -30,6 +31,7 @@ const FINALIZE_HIDE_DELAY_MS: u64 = 1200;
 const ERROR_HIDE_DELAY_MS: u64 = 2500;
 const COUNTDOWN_THRESHOLD_SECS: u64 = 30;
 const ASR_FINAL_WAIT_MS: u64 = 15_000;
+const NO_RECOGNIZED_SPEECH: &str = "未识别到有效语音。";
 const AUDIO_INPUT_START_TIMEOUT: Duration = Duration::from_secs(5);
 const ASR_STARTUP_RETRY_MAX_ATTEMPTS: u32 = 3;
 const ASR_RECONNECT_MAX_ATTEMPTS: u32 = 2;
@@ -131,7 +133,7 @@ impl SessionCoordinator {
             while let Some(msg) = rx.recv().await {
                 // Reserve the HUD before starting capture, including while settings
                 // and the foreground application are being resolved.
-                if matches!(msg, SessionMessage::HotkeyPressed) {
+                if matches!(msg, SessionMessage::HotkeyPressed { .. }) {
                     active_mirror.store(true, Ordering::SeqCst);
                 }
                 controller.handle_coordinated_message(&mut state, msg);
@@ -237,6 +239,8 @@ pub struct SessionController {
     injection_epoch: Arc<AtomicU64>,
     injection_cancel_flag: Arc<AtomicBool>,
     audio_epoch: Arc<AtomicU64>,
+    #[cfg(test)]
+    dispatch_service_override: Option<DispatchService>,
 }
 
 impl SessionController {
@@ -249,6 +253,14 @@ impl SessionController {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn dispatch_service(&self) -> Option<DispatchService> {
+        #[cfg(test)]
+        if let Some(service) = self.dispatch_service_override.as_ref() {
+            return Some(service.clone());
+        }
+        self.app_handle().map(|app| app.state::<DispatchService>().inner().clone())
     }
 
     fn attach_sender(&self, sender: UnboundedSender<SessionMessage>) {
@@ -301,7 +313,7 @@ impl SessionController {
     fn handle_coordinated_message(&self, state: &mut AppState, msg: SessionMessage) {
         // Configuration and cancellation do not admit new work. They must
         // remain effective even if an installation subsequently fails.
-        let _work = if matches!(&msg, SessionMessage::ApplySettings { .. } | SessionMessage::CancelSession(_)) {
+        let _work = if matches!(&msg, SessionMessage::ApplySettings { .. } | SessionMessage::CancelSession(_) | SessionMessage::DispatchDone { .. }) {
             None
         } else {
             let Some(work) = self.work_gate.try_work() else {
@@ -316,8 +328,13 @@ impl SessionController {
     /// Message dispatcher: update state inside the coordinator loop.
     fn handle_message(&self, state: &mut AppState, msg: SessionMessage) {
         match msg {
-            SessionMessage::HotkeyPressed => self.on_hotkey_pressed(state),
-            SessionMessage::HotkeyReleased => self.on_hotkey_released(state),
+            SessionMessage::HotkeyPressed { at } => self.on_hotkey_pressed_at(state, at),
+            SessionMessage::HotkeyReleased { at } => self.on_hotkey_released_at(state, at),
+            SessionMessage::UpgradeHoldReached { generation } => {
+                if state.on_upgrade_hold(generation) {
+                    self.emit_state_from(state);
+                }
+            }
             SessionMessage::HoldThresholdReached { audio_epoch } => {
                 if self.is_current_audio_epoch(audio_epoch) && state.is_recording {
                     self.on_hold_threshold_reached_state(state);
@@ -535,6 +552,38 @@ impl SessionController {
                     self.on_asr_refinement_failed_state(state, reason);
                 }
             }
+            SessionMessage::DispatchReady { submission, lookup } => {
+                if !state.injection_in_progress || state.dispatch_committed
+                    || !matches!(state.output_target, OutputTarget::AiDispatch(_))
+                    || self.injection_epoch.load(Ordering::SeqCst) != submission.epoch
+                    || self.injection_cancel_flag.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                let Some(lookup) = lookup else {
+                    state.injection_in_progress = false;
+                    self.fail_asr_with_recording_state(state, NO_RECOGNIZED_SPEECH.into());
+                    return;
+                };
+                let service = self.dispatch_service().expect("dispatch lookup requires a service");
+                let locale = state.dictation.as_ref().expect("active dictation").settings.ui_language.clone();
+                let controller = self.clone();
+                // Only this coordinator can accept Esc or grant the send job.
+                // Once granted, neither the receipt nor its history is cancellable.
+                state.dispatch_committed = true;
+                let pending = lookup.commit(service, submission, locale);
+                tauri::async_runtime::spawn(async move {
+                    let (submission, notice) = pending.await;
+                    controller.send_message(SessionMessage::DispatchDone { submission, notice });
+                });
+            }
+            SessionMessage::DispatchDone { submission, notice } => {
+                if state.dispatch_committed && state.injection_in_progress
+                    && self.injection_epoch.load(Ordering::SeqCst) == submission.epoch
+                {
+                    self.handle_dispatch_done_state(state, submission.final_text, notice);
+                }
+            }
             SessionMessage::InjectDone {
                 text,
                 corrected,
@@ -587,12 +636,12 @@ impl SessionController {
 
     /// Hotkey pressed -> enter Pending, arm hold timer, show HUD.
     pub fn handle_hotkey_pressed(&self) {
-        self.send_message(SessionMessage::HotkeyPressed);
+        self.send_message(SessionMessage::HotkeyPressed { at: std::time::Instant::now() });
     }
 
     /// Hotkey released -> resolve to hands-free or finalize depending on mode.
     pub fn handle_hotkey_released(&self) {
-        self.send_message(SessionMessage::HotkeyReleased);
+        self.send_message(SessionMessage::HotkeyReleased { at: std::time::Instant::now() });
     }
 
     /// ESC or manual cancel -> abort current session.
@@ -696,15 +745,14 @@ impl SessionController {
         }
     }
 
-    fn start_hold_timer(&self, threshold_ms: u64) {
+    fn start_hold_timer(&self, deadline: std::time::Instant, message: SessionMessage) {
         self.cancel_hold_timer();
         self.cancel_asr_final_timeout();
 
         let controller = self.clone();
-        let audio_epoch = self.current_audio_epoch();
         let handle = tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(threshold_ms)).await;
-            controller.send_message(SessionMessage::HoldThresholdReached { audio_epoch });
+            tokio::time::sleep_until(deadline.into()).await;
+            controller.send_message(message);
         });
 
         if let Ok(mut guard) = self.hold_timer.lock() {
@@ -968,6 +1016,11 @@ impl SessionController {
             hud.emit_recording_style(recording_style_for_hud, is_batch);
             hud.emit_correcting(state.is_correcting);
             hud.emit_intent(state.intent);
+            let bot = match &state.output_target {
+                OutputTarget::AiDispatch(bot) => Some(bot.name.as_str()),
+                OutputTarget::Cursor => None,
+            };
+            hud.emit_dispatch_target(bot);
             let recognizing_stage = resolve_hud_recognizing_stage(state, is_batch);
             hud.emit_recognizing(recognizing_stage);
             if should_emit_recognition_stopped(state, is_batch) {
@@ -1104,6 +1157,9 @@ impl SessionController {
     }
 
     fn handle_cancel_session_state(&self, state: &mut AppState, reason: CancelReason) {
+        if state.dispatch_committed && state.injection_in_progress {
+            return;
+        }
         log::info!("Cancelling session: {:?}", reason);
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         crate::post_edit::coordinator::cancel();
@@ -1607,12 +1663,18 @@ impl Default for SessionController {
             injection_epoch: Arc::new(AtomicU64::new(0)),
             injection_cancel_flag: Arc::new(AtomicBool::new(false)),
             audio_epoch: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            dispatch_service_override: None,
         }
     }
 }
 
 #[cfg(test)]
 mod asr_regression_tests;
+
+#[cfg(test)]
+#[path = "../ai_dispatch/session_tests.rs"]
+mod dispatch_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1893,14 +1955,14 @@ mod tests {
             },
         );
         assert_eq!(state.compiled_replacement_rules.len(), 1);
-        controller.handle_coordinated_message(&mut state, SessionMessage::HotkeyPressed);
+        controller.handle_coordinated_message(&mut state, SessionMessage::HotkeyPressed { at: std::time::Instant::now() });
         assert_eq!(state.session_state, HotkeySessionState::Idle);
         state.handle_hotkey_pressed();
         controller.handle_coordinated_message(&mut state, SessionMessage::CancelSession(CancelReason::EscapeKey));
         assert_eq!(state.session_state, HotkeySessionState::Idle);
         drop(install);
         assert_eq!(state.compiled_replacement_rules.len(), 1);
-        controller.handle_coordinated_message(&mut state, SessionMessage::HotkeyPressed);
+        controller.handle_coordinated_message(&mut state, SessionMessage::HotkeyPressed { at: std::time::Instant::now() });
         assert_ne!(state.session_state, HotkeySessionState::Idle);
         controller.handle_coordinated_message(&mut state, SessionMessage::CancelSession(CancelReason::EscapeKey));
     }

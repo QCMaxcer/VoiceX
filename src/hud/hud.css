@@ -407,6 +407,13 @@ body.error .text-area {
     display: none;
 }
 
+/* A cached Bot name must not crowd out the live transcript. */
+.intent-chip.dispatch {
+    max-inline-size: 112px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
 .intent-chip.translate {
     color: var(--hud-chip-translate-text);
     background: var(--hud-chip-translate-fill);

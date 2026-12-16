@@ -424,6 +424,21 @@ impl HudService {
         let _ = self.app_handle.emit("state:intent", payload);
     }
 
+    pub(crate) fn emit_dispatch_target(&self, bot: Option<&str>) {
+        let payload = json!({ "bot": bot });
+        self.cache_event("state:dispatch_target", &payload);
+        let _ = self.app_handle.emit_to("hud", "state:dispatch_target", payload);
+    }
+
+    pub(crate) fn emit_dispatch_notice(&self, notice: &crate::ai_dispatch::DispatchNotice) {
+        self.send_dispatch_notice(json!({ "key": notice.status.hud_key(), "bot": notice.bot, "copied": notice.copied }));
+    }
+
+    fn send_dispatch_notice(&self, payload: serde_json::Value) {
+        self.cache_event("state:dispatch_notice", &payload);
+        let _ = self.app_handle.emit_to("hud", "state:dispatch_notice", payload);
+    }
+
     /// Report the state of a read. `None` means it ended.
     pub fn emit_reading(
         &self,
@@ -474,6 +489,8 @@ impl HudService {
         self.emit_recognizing(None);
         self.emit_correcting(false);
         self.emit_intent(ProcessingIntent::Assistant);
+        self.emit_dispatch_target(None);
+        self.send_dispatch_notice(serde_json::Value::Null);
         self.emit_error(None);
         self.clear_transcript();
         self.emit_audio_level(0.0);

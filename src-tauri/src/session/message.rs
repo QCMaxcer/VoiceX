@@ -70,8 +70,9 @@ pub enum CancelReason {
 
 #[derive(Debug)]
 pub enum SessionMessage {
-    HotkeyPressed,
-    HotkeyReleased,
+    HotkeyPressed { at: std::time::Instant },
+    HotkeyReleased { at: std::time::Instant },
+    UpgradeHoldReached { generation: u64 },
     HoldThresholdReached {
         audio_epoch: u64,
     },
@@ -141,6 +142,14 @@ pub enum SessionMessage {
     AsrRefinementFailed {
         reason: String,
         audio_epoch: u64,
+    },
+    DispatchReady {
+        submission: crate::ai_dispatch::Submission,
+        lookup: Option<crate::ai_dispatch::LookupResult>,
+    },
+    DispatchDone {
+        submission: crate::ai_dispatch::Submission,
+        notice: crate::ai_dispatch::DispatchNotice,
     },
     InjectDone {
         text: String,

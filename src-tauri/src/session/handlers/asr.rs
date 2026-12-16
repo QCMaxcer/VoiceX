@@ -2,6 +2,7 @@ use std::{future::Future, path::PathBuf, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    ai_dispatch::{FinalText, OutputTarget, Submission},
     asr::{
         transcribe_audio_path_detailed, AsrConfig, AsrEvent, AsrFailure, AsrProviderType,
         refinement::PostRecordingRefineProvider,
@@ -12,8 +13,7 @@ use crate::{
 };
 
 use super::super::SessionController;
-use crate::logging::preview;
-use crate::session::{InjectionOutcome, SessionMessage};
+use crate::session::{InjectionOutcome, SessionMessage, NO_RECOGNIZED_SPEECH};
 
 // Allow a fixed setup and inference budget plus the length of the recording.
 // Local inference does not wait on a network service and can be slower than realtime.
@@ -102,18 +102,13 @@ impl SessionController {
             // forces it when the last packet arrives — so it is kept only for
             // the case that invariant ever breaks.
             log::debug!(
-                "ASR final (len={}, definite={}, prefetch={}): {}",
+                "ASR final (len={}, definite={}, prefetch={})",
                 text.chars().count(),
                 evt.definite,
                 evt.prefetch,
-                preview(text)
             );
         } else {
-            log::debug!(
-                "ASR partial (len={}): {}",
-                text.chars().count(),
-                preview(text)
-            );
+            log::debug!("ASR partial (len={})", text.chars().count());
         }
     }
 
@@ -200,7 +195,6 @@ impl SessionController {
 
         let has_final = state.has_final_result;
         let final_text_len = state.session_final_text.chars().count();
-        let final_text_prev = preview(&state.session_final_text);
         log::info!(
             "ASR stream finished (has_final={}, len={}, refinement_mode_active={})",
             has_final,
@@ -211,9 +205,6 @@ impl SessionController {
                     .and_then(PostRecordingRefineProvider::from_config)
                     .is_some(),
         );
-        if !final_text_prev.is_empty() {
-            log::debug!("ASR final preview: {}", final_text_prev);
-        }
 
         self.maybe_inject_final_state(state);
     }
@@ -375,7 +366,7 @@ impl SessionController {
         if !state.has_final_result || state.session_final_text.trim().is_empty() {
             if state.session_state == HotkeySessionState::Finalizing {
                 log::info!("Realtime ASR finished without recognized text");
-                self.fail_asr_with_recording_state(state, "未识别到有效语音。".into());
+                self.fail_asr_with_recording_state(state, NO_RECOGNIZED_SPEECH.into());
             }
             return;
         }
@@ -398,6 +389,7 @@ impl SessionController {
             .map(|p| p.to_string_lossy().to_string());
         let recording_style = state.recording_style;
         let intent = state.intent;
+        let output_target = state.output_target.clone();
         let original_text_for_diff = text.clone();
         let controller = self.clone();
         let injection_epoch = self
@@ -410,7 +402,8 @@ impl SessionController {
             injection_epoch,
         };
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let post_edit_attempt = crate::post_edit::coordinator::begin_attempt();
+        let post_edit_attempt = matches!(output_target, OutputTarget::Cursor)
+            .then(crate::post_edit::coordinator::begin_attempt);
         let remove_punctuation = settings.remove_trailing_punctuation;
         let threshold = settings.short_sentence_threshold;
         let remove_blank_lines = settings.remove_blank_lines;
@@ -549,6 +542,36 @@ impl SessionController {
                 return;
             }
             controller.emit_transcript(&final_text, true);
+            if let OutputTarget::AiDispatch(bot) = output_target {
+                let lookup = if final_text.trim().is_empty() {
+                    None
+                } else {
+                    let Some(service) = controller.dispatch_service() else {
+                        // Only headless tests run a session without desktop services.
+                        return;
+                    };
+                    Some(service.lookup(bot).await)
+                };
+                controller.send_message(SessionMessage::DispatchReady {
+                    submission: Submission {
+                        epoch: injection_epoch,
+                        final_text: FinalText {
+                            text: final_text,
+                            original: original_for_history,
+                            corrected,
+                            llm_invoked,
+                            recording_style,
+                            duration_ms,
+                            audio_path,
+                            intent,
+                        },
+                    },
+                    lookup,
+                });
+                return;
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let post_edit_attempt = post_edit_attempt.expect("cursor output has a post-edit attempt");
             let target_controller = controller.clone();
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             let (post_edit_tx, post_edit_rx) = std::sync::mpsc::sync_channel(1);

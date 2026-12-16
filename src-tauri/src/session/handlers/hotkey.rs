@@ -1,14 +1,25 @@
+use std::time::{Duration, Instant};
+
 use tauri::{Emitter, Manager};
 
-use crate::state::{AppState, HotkeySessionState, RecordingStyle};
+use crate::{
+    ai_dispatch::ConfigFile,
+    session::SessionMessage,
+    state::{AppState, HotkeySessionState, RecordingStyle, UPGRADE_HOLD_MS},
+};
 
 use super::super::SessionController;
 
 impl SessionController {
+    #[cfg(test)]
     pub fn on_hotkey_pressed(&self, state: &mut AppState) {
-        if state.terminal_error_message.is_some() {
-            // The microphone was released by the terminal failure handler.
-            // A new press may retry immediately, including after a provider switch.
+        self.on_hotkey_pressed_at(state, Instant::now());
+    }
+
+    pub(in crate::session) fn on_hotkey_pressed_at(&self, state: &mut AppState, at: Instant) {
+        if state.terminal_error_message.is_some() || state.dispatch_notice_visible {
+            // The microphone has been released. The next press can start
+            // immediately, including after a provider switch.
             self.hide_hud_and_reset_state(state);
         } else if state.session_state == HotkeySessionState::Finalizing {
             return;
@@ -16,7 +27,7 @@ impl SessionController {
         self.cancel_auto_hide();
 
         let prev_state = state.session_state;
-        state.handle_hotkey_pressed();
+        state.handle_hotkey_pressed_at(at);
         let start_recording = state.session_state == HotkeySessionState::Pending
             && prev_state == HotkeySessionState::Idle;
 
@@ -37,6 +48,18 @@ impl SessionController {
                 }
             };
             self.set_preferred_device(settings.input_device_uid.as_deref());
+            if let Some(app) = self.app_handle() {
+                match app.state::<ConfigFile>().read() {
+                    Ok(config) => state.dispatch_config = config,
+                    Err(err) => {
+                        log::warn!("Cannot read ai-dispatch.json: {err}");
+                        self.show_hud(state);
+                        state.transition_to_finalizing();
+                        self.on_asr_startup_failed_state(state, err.to_string());
+                        return;
+                    }
+                }
+            }
             state.bind_dictation(settings);
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             crate::post_edit::coordinator::next_recording();
@@ -72,7 +95,7 @@ impl SessionController {
             // Bluetooth/USB devices never make the hotkey feel unresponsive.
             // Only the press that starts a session shows the HUD. Showing it
             // again — on the press that stops a hands-free recording, or the
-            // second tap of a translation upgrade — restarts the capsule's
+            // second or third tap of an upgrade — restarts the capsule's
             // entrance under a capsule already on screen, and it flickers.
             self.show_hud(state);
             self.emit_state_from(state);
@@ -100,13 +123,29 @@ impl SessionController {
                     }
                 });
             }
-            self.start_hold_timer(state.hold_threshold_ms);
+            self.start_hold_timer(
+                Instant::now() + Duration::from_millis(state.hold_threshold_ms),
+                SessionMessage::HoldThresholdReached {
+                    audio_epoch: self.current_audio_epoch(),
+                },
+            );
         } else {
+            if let Some(generation) = state.upgrade_hold_generation() {
+                self.start_hold_timer(
+                    at + Duration::from_millis(UPGRADE_HOLD_MS),
+                    SessionMessage::UpgradeHoldReached { generation },
+                );
+            }
             self.emit_state_from(state);
         }
     }
 
+    #[cfg(test)]
     pub fn on_hotkey_released(&self, state: &mut AppState) {
+        self.on_hotkey_released_at(state, Instant::now());
+    }
+
+    pub(in crate::session) fn on_hotkey_released_at(&self, state: &mut AppState, at: Instant) {
         // A release after timeout, failure or an ignored press must leave
         // the pending cleanup timer and HUD state alone.
         if state.session_state == HotkeySessionState::Finalizing
@@ -117,7 +156,7 @@ impl SessionController {
         self.cancel_hold_timer();
 
         let was_recording = state.is_recording;
-        state.handle_hotkey_released();
+        state.handle_hotkey_released_at(at);
 
         if was_recording && !state.is_recording {
             if state.audio_capture_started {

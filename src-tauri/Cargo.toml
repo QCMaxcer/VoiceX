@@ -39,6 +39,7 @@ protoc-bin-vendored = "3"
 # drawn inside it; WKWebView only draws transparent with it.
 tauri = { version = "2.13", features = ["image-png", "tray-icon", "macos-private-api"] }
 tauri-plugin-opener = "2.7.3"
+tauri-plugin-notification = "2.8.1"
 tauri-plugin-single-instance = "2.5.5"
 
 # Serialization

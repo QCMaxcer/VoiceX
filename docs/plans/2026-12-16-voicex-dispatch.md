@@ -62,7 +62,7 @@
 - 派发目标接口，本期仅 Orca 实现：
   - 定位 Orca CLI 可执行文件本体（Windows 上是 `orca.exe`，不经 `orca.cmd` / `cmd /c`；其他平台按同名可执行文件查找），参数数组传递，转写文字作为单个参数，任何情况下不经 shell。进程控制参考 `asr/qwen_local_client.rs`（`tokio::process::Command`、`kill_on_drop`、超时；`CREATE_NO_WINDOW` 用 `cfg(windows)` 隔离），但**不复制它的完整参数日志**——日志里不得出现转写全文。
   1. `orca bot chats --bot <uuid> --json`：`result.bot` 作当前名字；`result.chats` 中 `home && homeOf=="owner" && !closed` 的 `id`。
-  2. 提交点后 `orca agent send <id> <text> --json` → `requestId`。
+  2. 提交点后 `orca agent send <id> --text=<全文> --json`（`--text=` 与全文合成单个 argv；该 CLI 不支持用 `--` 结束选项，以 `-` 开头的位置参数会被当成选项）→ 成功回执 `result.status=="accepted"`，取 `result.receipt.requestId`。
   3. 后台循环 `orca agent wait <requestId> --timeout 600 --json`（单次上限 600 秒）：退出码 2（timed_out）且总计未满 1800 秒才继续，其余立即结束。只有 `status=="done"` 且 `outcome=="success"` 才算回答成功。
   4. 绑定本轮回复（保守规则，拿不准就不展示首句）：`orca agent read <id> --limit 20 --json`，同时满足以下全部条件才展示首句——① 本次发送文本在这 20 条里作为 user 消息**恰好出现一次**（出现 0 次，如被截断，或 ≥ 2 次，如同文连发，都不展示）；② 它之后没有任何其他 user 消息；③ 它之后至少有一条 assistant 消息，取**最后一条** assistant 消息作为最终答复（前面的可能是进度）。否则正文用 `notify.replyUnbound`。用例：同文连发（X→A→X→B）、进度后有终答、目标消息被 20 条截断、之后插入他人消息。
   5. 通知点击：`orca bot chats open <id> --bot <uuid> --focus --json`，绑定发送时的那个 Bot 和对话。

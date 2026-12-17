@@ -319,6 +319,26 @@ fn check(text: &str) -> Result<(), LlmStageError> {
     Ok(())
 }
 
+pub(crate) fn strict_reading_llm_config(settings: &AppSettings) -> Option<crate::llm::LLMConfig> {
+    let selected = settings_for_llm_key(settings, &settings.tts_llm_provider_key);
+    // A deleted custom endpoint must not redirect selected text to the
+    // first remaining endpoint. Reject unknown provider keys as well.
+    let kind = serde_json::from_value::<crate::llm::LLMProviderType>(serde_json::Value::String(
+        selected.llm_provider_type.clone(),
+    ))
+    .ok()?;
+    if kind == crate::llm::LLMProviderType::Custom
+        && !selected
+            .llm_custom_endpoints
+            .iter()
+            .any(|endpoint| endpoint.id == selected.llm_active_custom_endpoint_id)
+    {
+        return None;
+    }
+    let config = build_llm_config_from_settings(&selected);
+    config.missing_request_fields().is_empty().then_some(config)
+}
+
 pub(super) fn generate(
     settings: &AppSettings,
     text: &str,
@@ -326,25 +346,8 @@ pub(super) fn generate(
     progress: &Mutex<ReadingPhase>,
 ) -> Result<(String, i64), LlmStageError> {
     let template = prompt(settings)?;
-    let selected = settings_for_llm_key(settings, &settings.tts_llm_provider_key);
-    // A deleted custom endpoint must not redirect selected text to the
-    // first remaining endpoint. Reject unknown provider keys as well.
-    let kind = serde_json::from_value::<crate::llm::LLMProviderType>(serde_json::Value::String(
-        selected.llm_provider_type.clone(),
-    ))
-    .map_err(|_| LlmStageError::Summary("summary_not_configured"))?;
-    if kind == crate::llm::LLMProviderType::Custom
-        && !selected
-            .llm_custom_endpoints
-            .iter()
-            .any(|endpoint| endpoint.id == selected.llm_active_custom_endpoint_id)
-    {
-        return Err(LlmStageError::Summary("summary_not_configured"));
-    }
-    let config = build_llm_config_from_settings(&selected);
-    if !config.missing_request_fields().is_empty() {
-        return Err(LlmStageError::Summary("summary_not_configured"));
-    }
+    let config = strict_reading_llm_config(settings)
+        .ok_or(LlmStageError::Summary("summary_not_configured"))?;
     let client = LLMClient::new(config).without_content_logging();
     let start = Instant::now();
     let mut calls = 0;

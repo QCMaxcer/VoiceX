@@ -5,7 +5,7 @@ import {
   buildGestureLegend,
   buildTriggerOptions,
   isMultiTapActive,
-  isReplyNotifyDisabled,
+  isReplyActionDisabled,
   useAiDispatchStore,
   type BotTarget,
   type DispatchConfig
@@ -112,19 +112,19 @@ export function checkGestureLegendAndMultiTapWindow() {
   const tZh = makeTranslator(zhCN)
   const bot: BotTarget = { uuid: '00000000-0000-0000-0000-000000000001', name: 'Helper' }
 
-  const bothOff: DispatchConfig = { aiDispatchTrigger: 'off', translationTrigger: 'off', target: null, replyNotification: false }
+  const bothOff: DispatchConfig = { aiDispatchTrigger: 'off', translationTrigger: 'off', target: null, replyAction: 'off' }
   assertEqual(isMultiTapActive(bothOff, true, 'ready'), false, 'window must be disabled when both are off')
   assertEqual(buildGestureLegend(bothOff, true, tZh, 'ready').length, 2, 'only tap and hold should show')
 
-  const noTarget: DispatchConfig = { aiDispatchTrigger: 'double_tap', translationTrigger: 'off', target: null, replyNotification: false }
+  const noTarget: DispatchConfig = { aiDispatchTrigger: 'double_tap', translationTrigger: 'off', target: null, replyAction: 'off' }
   assertEqual(isMultiTapActive(noTarget, true, 'ready'), false, 'AI dispatch without target is ineffective')
   assertEqual(buildGestureLegend(noTarget, true, tZh, 'ready').length, 2, 'AI dispatch without target must not appear in legend')
 
-  const transDisabled: DispatchConfig = { aiDispatchTrigger: 'off', translationTrigger: 'double_tap', target: null, replyNotification: false }
+  const transDisabled: DispatchConfig = { aiDispatchTrigger: 'off', translationTrigger: 'double_tap', target: null, replyAction: 'off' }
   assertEqual(isMultiTapActive(transDisabled, false, 'ready'), false, 'translation off in LLM disables window')
   assertEqual(buildGestureLegend(transDisabled, false, tZh, 'ready').length, 2, 'disabled translation must not appear in legend')
 
-  const bothActive: DispatchConfig = { aiDispatchTrigger: 'double_tap', translationTrigger: 'triple_tap', target: bot, replyNotification: false }
+  const bothActive: DispatchConfig = { aiDispatchTrigger: 'double_tap', translationTrigger: 'triple_tap', target: bot, replyAction: 'off' }
   assertEqual(isMultiTapActive(bothActive, true, 'ready'), true, 'window must be active when triggers are effective')
   const legend = buildGestureLegend(bothActive, true, tZh, 'ready')
   assertEqual(legend.map(i => `${i.gesture}:${i.action}`).join('|'), '单击:免按说话|长按:按住说话|双击:AI 派发|三击:翻译', 'legend should list double then triple')
@@ -142,7 +142,7 @@ export async function checkLegendAndMultiTapWindowWhileLoadingOrFailed() {
     aiDispatchTrigger: 'double_tap',
     translationTrigger: 'triple_tap',
     target: bot,
-    replyNotification: false
+    replyAction: 'off'
   }
   let saveSettingsCalls = 0
   const pendingLoad = deferred<DispatchConfig>()
@@ -236,7 +236,7 @@ export async function checkFailedEditDoesNotLeakIntoSubsequentEdit() {
     aiDispatchTrigger: 'double_tap',
     translationTrigger: 'triple_tap',
     target: botA,
-    replyNotification: false
+    replyAction: 'off'
   }
   let failNext = true
 
@@ -286,19 +286,19 @@ export async function checkReloadDisablesEditingAndDiscardsStaleResponses() {
     aiDispatchTrigger: 'double_tap',
     translationTrigger: 'triple_tap',
     target: botA,
-    replyNotification: false
+    replyAction: 'off'
   }
   const staleConfig: DispatchConfig = {
     aiDispatchTrigger: 'off',
     translationTrigger: 'off',
     target: null,
-    replyNotification: false
+    replyAction: 'off'
   }
   const latestConfig: DispatchConfig = {
     aiDispatchTrigger: 'triple_tap',
     translationTrigger: 'double_tap',
     target: botA,
-    replyNotification: false
+    replyAction: 'off'
   }
   let writeAttempts = 0
   let loadCount = 0
@@ -362,7 +362,7 @@ export async function checkReloadDisablesEditingAndDiscardsStaleResponses() {
         aiDispatchTrigger: 'triple_tap',
         translationTrigger: 'off',
         target: botA,
-        replyNotification: false
+        replyAction: 'off'
       })
       await savePromise
       assertEqual(aiDispatch.loadStatus, 'loading', 'status must stay loading while post-save re-read is pending')
@@ -374,7 +374,7 @@ export async function checkReloadDisablesEditingAndDiscardsStaleResponses() {
         aiDispatchTrigger: 'triple_tap',
         translationTrigger: 'off',
         target: botA,
-        replyNotification: false
+        replyAction: 'off'
       })
       await reenterLoad
       assertEqual(aiDispatch.loadStatus, 'ready', 'post-save re-read should finish ready')
@@ -399,7 +399,7 @@ export async function checkOfficialTranslationTriggerNeverChanges() {
     aiDispatchTrigger: 'off',
     translationTrigger: 'double_tap',
     target: null,
-    replyNotification: false
+    replyAction: 'off'
   }
 
   await withMockTauri(
@@ -466,27 +466,27 @@ export async function checkOfflineOrcaShowsSavedBotName() {
   )
 }
 
-export async function checkReplyNotificationToggleAndGuards() {
+export async function checkReplyActionDropdownAndGuards() {
   const bot: BotTarget = { uuid: '00000000-0000-0000-0000-000000000008', name: 'Helper' }
   assertEqual(
-    isReplyNotifyDisabled({ aiDispatchTrigger: 'off', translationTrigger: 'double_tap', target: bot, replyNotification: false }, true),
+    isReplyActionDisabled({ aiDispatchTrigger: 'off', translationTrigger: 'double_tap', target: bot, replyAction: 'off' }, true),
     true,
-    'reply notify switch must be disabled when AI dispatch trigger is off'
+    'reply action dropdown must be disabled when AI dispatch trigger is off'
   )
   assertEqual(
-    isReplyNotifyDisabled({ aiDispatchTrigger: 'double_tap', translationTrigger: 'off', target: null, replyNotification: false }, true),
+    isReplyActionDisabled({ aiDispatchTrigger: 'double_tap', translationTrigger: 'off', target: null, replyAction: 'off' }, true),
     true,
-    'reply notify switch must be disabled when target is unset'
+    'reply action dropdown must be disabled when target is unset'
   )
   assertEqual(
-    isReplyNotifyDisabled({ aiDispatchTrigger: 'double_tap', translationTrigger: 'off', target: bot, replyNotification: false }, false),
+    isReplyActionDisabled({ aiDispatchTrigger: 'double_tap', translationTrigger: 'off', target: bot, replyAction: 'off' }, false),
     true,
-    'reply notify switch must be disabled while not editable'
+    'reply action dropdown must be disabled while not editable'
   )
   assertEqual(
-    isReplyNotifyDisabled({ aiDispatchTrigger: 'double_tap', translationTrigger: 'off', target: bot, replyNotification: false }, true),
+    isReplyActionDisabled({ aiDispatchTrigger: 'double_tap', translationTrigger: 'off', target: bot, replyAction: 'off' }, true),
     false,
-    'reply notify switch must be enabled when AI dispatch has a target and store is ready'
+    'reply action dropdown must be enabled when AI dispatch has a target and store is ready'
   )
 
   const pendingLoad = deferred<DispatchConfig>()
@@ -495,11 +495,13 @@ export async function checkReplyNotificationToggleAndGuards() {
     aiDispatchTrigger: 'double_tap',
     translationTrigger: 'triple_tap',
     target: bot,
-    replyNotification: false
+    replyAction: 'off'
   }
   await withMockTauri(
     (command, args) => {
-      if (command === 'get_ai_dispatch_config') return pendingLoad.promise
+      if (command === 'get_ai_dispatch_config') {
+        return writeAttempts === 0 ? pendingLoad.promise : Promise.resolve({ ...persisted })
+      }
       if (command === 'save_ai_dispatch_config') {
         writeAttempts++
         persisted = JSON.parse(JSON.stringify(args?.config))
@@ -509,17 +511,62 @@ export async function checkReplyNotificationToggleAndGuards() {
     },
     async ({ aiDispatch }) => {
       const loadPromise = aiDispatch.load()
-      await aiDispatch.setReplyNotification(true)
-      assertEqual(writeAttempts, 0, 'reply notification toggle must not write while loading')
+      await aiDispatch.setReplyAction('read')
+      assertEqual(writeAttempts, 0, 'reply action dropdown must not write while loading')
 
       pendingLoad.resolve(JSON.parse(JSON.stringify(persisted)))
       await loadPromise
-      assertEqual(aiDispatch.config.replyNotification, false, 'reply notification must default to false')
+      assertEqual(aiDispatch.config.replyAction, 'off', 'reply action must default to off')
 
-      await aiDispatch.setReplyNotification(true)
-      assertEqual(writeAttempts, 1, 'reply notification toggle must save atomically')
-      assertEqual(aiDispatch.config.replyNotification, true, 'UI must reflect persisted replyNotification')
-      assertEqual(persisted.replyNotification, true, 'file must persist replyNotification')
+      await aiDispatch.setReplyAction('read')
+      assertEqual(writeAttempts, 1, 'reply action dropdown must save atomically')
+      assertEqual(aiDispatch.config.replyAction, 'read', 'UI must reflect persisted replyAction')
+      assertEqual(persisted.replyAction, 'read', 'file must persist replyAction')
+      await aiDispatch.load()
+      assertEqual(aiDispatch.config.replyAction, 'read', 'reload must preserve the persisted reading choice')
     }
   )
+}
+
+export async function checkFailedMigrationLeavesSettingsUsableAndShowsSaveError() {
+  const config: DispatchConfig = {
+    aiDispatchTrigger: 'double_tap',
+    translationTrigger: 'triple_tap',
+    target: { uuid: '00000000-0000-0000-0000-000000000001', name: 'Fixture' },
+    replyAction: 'notify'
+  }
+  await withMockTauri(
+    (command, args) => {
+      if (command === 'get_ai_dispatch_config') return Promise.resolve({ ...config, migrationWriteFailed: true })
+      if (command === 'save_ai_dispatch_config') {
+        if (Object.prototype.hasOwnProperty.call(args?.config, 'migrationWriteFailed')) {
+          throw new Error('migration metadata must not be saved')
+        }
+        return Promise.resolve(args?.config)
+      }
+      throw new Error(`Unexpected command: ${command}`)
+    },
+    async ({ aiDispatch }) => {
+      await aiDispatch.load()
+      assertEqual(aiDispatch.canEdit, true, 'a usable migrated config must still load')
+      assertEqual(aiDispatch.config.replyAction, 'notify', 'show the migrated value despite failed disk write')
+      assertEqual(aiDispatch.migrationWriteFailed, true, 'settings must have the save-error signal')
+      await aiDispatch.setReplyAction('read')
+      assertEqual(aiDispatch.migrationWriteFailed, false, 'successful save clears the migration failure')
+    }
+  )
+}
+
+export function checkChineseLocaleHasNoRepeatedQuestionMarks() {
+  function check(messages: object, prefix = '') {
+    for (const [key, value] of Object.entries(messages)) {
+      const path = prefix ? `${prefix}.${key}` : key
+      if (typeof value !== 'string') {
+        check(value, path)
+      } else if (/\?{2,}/u.test(value)) {
+        throw new Error(`zh-CN:${path}: repeated question marks in a message`)
+      }
+    }
+  }
+  check(zhCN)
 }

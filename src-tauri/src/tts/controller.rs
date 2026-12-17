@@ -224,6 +224,16 @@ enum SpeechOrigin {
 struct ActiveSpeech {
     origin: SpeechOrigin,
     backend: Arc<dyn TtsBackend>,
+    reply_stop: Option<Arc<Mutex<Option<ReplySpeechEnd>>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplySpeechEnd {
+    Finished,
+    ManualStop,
+    Dictation,
+    Rejected,
+    Failed,
 }
 
 #[derive(Default)]
@@ -244,6 +254,8 @@ struct ControllerInner {
     /// windows where neither said "busy" and a second hotkey press started a
     /// second read instead of stopping the first.
     session: SessionSlot,
+    speech_revision: AtomicU64,
+    manual_stop_revision: AtomicU64,
     /// Dictation owns the HUD through microphone capture and finalization.
     dictation_active: Mutex<Option<Arc<AtomicBool>>>,
     /// Shared with dictation. Each presentation has its own generation.
@@ -553,7 +565,12 @@ impl TtsController {
         let token = self
             .claim_read()
             .ok_or_else(|| TtsError::Backend("dictation is active".into()))?;
-        *active = Some(ActiveSpeech { origin, backend });
+        *active = Some(ActiveSpeech {
+            origin,
+            backend,
+            reply_stop: None,
+        });
+        self.inner.speech_revision.fetch_add(1, Ordering::SeqCst);
         Ok(token)
     }
 
@@ -578,6 +595,194 @@ impl TtsController {
 
     pub fn is_active(&self) -> bool {
         self.inner.session.is_active()
+    }
+
+    // Revisions let the dispatch queue see even a read or stop that happened
+    // entirely between two samples.
+    pub(crate) fn reply_speech_activity(&self) -> (bool, u64, u64) {
+        (
+            self.is_active(),
+            self.inner.speech_revision.load(Ordering::SeqCst),
+            self.inner.manual_stop_revision.load(Ordering::SeqCst),
+        )
+    }
+
+    pub(crate) fn is_direct_text(text: &str) -> bool {
+        super::summary::direct(text)
+    }
+
+    pub(crate) fn generate_text_summary(
+        settings: &AppSettings,
+        text: &str,
+        token: &super::CancelToken,
+        phase: &Mutex<ReadingPhase>,
+    ) -> Result<(String, i64), LlmStageError> {
+        super::summary::generate(settings, text, token, phase)
+    }
+
+    /// Reserve the normal reading session before preparation, then speak its
+    /// finished script directly, using the same HUD, engine and usage path.
+    pub(crate) fn speak_text(
+        &self,
+        may_claim: impl Fn() -> bool,
+        prepare: impl FnOnce(
+                &mut AppSettings,
+                &super::CancelToken,
+                &Mutex<ReadingPhase>,
+            ) -> Result<(String, i64), LlmStageError>
+            + Send
+            + 'static,
+    ) -> Result<tokio::sync::oneshot::Receiver<ReplySpeechEnd>, ReplySpeechEnd> {
+        let _work = self
+            .inner
+            .work_gate
+            .try_work()
+            .ok_or(ReplySpeechEnd::Rejected)?;
+        if !may_claim() || self.dictation_active() || self.is_active() {
+            return Err(ReplySpeechEnd::Rejected);
+        }
+        let app = self.app().ok_or(ReplySpeechEnd::Failed)?;
+        let settings = load_settings().ok_or(ReplySpeechEnd::Failed)?;
+        let backend = self
+            .backend_for(&settings.tts_provider_type, Some(&settings))
+            .ok_or(ReplySpeechEnd::Failed)?;
+        self.start_text(
+            settings,
+            backend,
+            may_claim,
+            prepare,
+            move |characters, calls, elapsed| {
+                record_read_usage(ReadKind::Read, characters, calls, elapsed, || {
+                    app.state::<crate::sync_v2::engine::SyncV2Service>()
+                        .notify_local_change();
+                });
+            },
+        )
+    }
+
+    fn start_text(
+        &self,
+        mut settings: AppSettings,
+        backend: Arc<dyn TtsBackend>,
+        may_claim: impl Fn() -> bool,
+        prepare: impl FnOnce(
+                &mut AppSettings,
+                &super::CancelToken,
+                &Mutex<ReadingPhase>,
+            ) -> Result<(String, i64), LlmStageError>
+            + Send
+            + 'static,
+        record: impl FnOnce(i64, i64, std::time::Duration) + Send + 'static,
+    ) -> Result<tokio::sync::oneshot::Receiver<ReplySpeechEnd>, ReplySpeechEnd> {
+        let reply_stop = Arc::new(Mutex::new(None));
+        let token = {
+            let mut active = self.inner.active.lock().unwrap();
+            if self.is_active() || !may_claim() {
+                return Err(ReplySpeechEnd::Rejected);
+            }
+            let token = self.claim_read().ok_or(ReplySpeechEnd::Rejected)?;
+            // Close the gap between the first check and publishing the slot:
+            // a subsequent physical key press can now see and stop this read.
+            if !may_claim() {
+                token.finish();
+                return Err(ReplySpeechEnd::Rejected);
+            }
+            *active = Some(ActiveSpeech {
+                origin: SpeechOrigin::Read,
+                backend: backend.clone(),
+                reply_stop: Some(reply_stop.clone()),
+            });
+            self.inner.speech_revision.fetch_add(1, Ordering::SeqCst);
+            token
+        };
+        self.announce_read();
+        let failure = Arc::new(Mutex::new(None));
+        let phase = Arc::new(Mutex::new(ReadingPhase::Preparing));
+        let piece_limit = caption_piece_limit(settings.tts_captions_enabled);
+        self.spawn_hud_driver(
+            token.clone(),
+            ReadKind::Read,
+            Arc::new(AtomicBool::new(false)),
+            backend.clone(),
+            failure.clone(),
+            phase.clone(),
+            piece_limit.is_some() && backend.reports_progress(),
+        );
+        if token.is_cancelled() {
+            // The HUD claim can lose to incoming dictation before its stop
+            // message reaches the controller. No work has started yet.
+            return Err(reply_stop
+                .lock()
+                .unwrap()
+                .unwrap_or(ReplySpeechEnd::Dictation));
+        }
+
+        let (done, result) = tokio::sync::oneshot::channel();
+        let worker_token = token.clone();
+        let controller = self.clone();
+        let worker_stop = reply_stop.clone();
+        let worker = thread::Builder::new()
+            .name("voicex-tts-reply".into())
+            .spawn(move || {
+                let token = worker_token;
+                let staged = if token.is_cancelled() {
+                    Err(LlmStageError::Cancelled)
+                } else {
+                    prepare(&mut settings, &token, &phase)
+                };
+                let (text, calls) = match staged {
+                    Ok(staged) if !token.is_cancelled() => staged,
+                    other => {
+                        // Serialize a preparation failure with the same stop path
+                        // that publishes the reason before releasing the slot.
+                        let _active = controller.inner.active.lock().unwrap();
+                        if let Err(err) = other {
+                            if !token.is_cancelled() {
+                                *failure.lock().unwrap() = Some(err.code().to_owned());
+                                log_event("reply_read_failed", &[("error", err.code().to_owned())]);
+                            }
+                        }
+                        token.finish();
+                        let end = worker_stop
+                            .lock()
+                            .unwrap()
+                            .unwrap_or(ReplySpeechEnd::Failed);
+                        let _ = done.send(end);
+                        return;
+                    }
+                };
+                let characters = text.chars().count() as i64;
+                let mut request = voice_request(&settings, text);
+                request.piece_limit = piece_limit;
+                let end = match backend.start(request, token.clone()) {
+                    Ok(()) => {
+                        let elapsed = wait_for_read_to_end(&token);
+                        record(characters, calls, elapsed);
+                        // Cloud reads get their own backend (including its failure
+                        // slot). System voices only surface synchronous failures.
+                        if backend.failure().is_some() {
+                            ReplySpeechEnd::Failed
+                        } else {
+                            ReplySpeechEnd::Finished
+                        }
+                    }
+                    Err(err) => {
+                        *failure.lock().unwrap() = Some(err.code().to_owned());
+                        log_event("reply_read_failed", &[("error", err.code().to_owned())]);
+                        ReplySpeechEnd::Failed
+                    }
+                };
+                let _active = controller.inner.active.lock().unwrap();
+                let end = worker_stop.lock().unwrap().unwrap_or(end);
+                let _ = done.send(end);
+            });
+        if let Err(err) = worker {
+            let _active = self.inner.active.lock().unwrap();
+            token.finish();
+            log::warn!("Could not start the reply reading worker: {}", err.kind());
+            return Err(reply_stop.lock().unwrap().unwrap_or(ReplySpeechEnd::Failed));
+        }
+        Ok(result)
     }
 
     /// Voices offered by `provider`, or by the configured one when `None`.
@@ -838,6 +1043,25 @@ impl TtsController {
         // driver's linger-and-hide.
         if reason == StopReason::Dictation {
             self.inner.hud_yielded.store(true, Ordering::SeqCst);
+        }
+
+        if self.inner.session.is_active() {
+            let end = match reason {
+                StopReason::Hotkey | StopReason::Escape | StopReason::Menu => {
+                    self.inner
+                        .manual_stop_revision
+                        .fetch_add(1, Ordering::SeqCst);
+                    ReplySpeechEnd::ManualStop
+                }
+                StopReason::Dictation => ReplySpeechEnd::Dictation,
+                StopReason::Ui | StopReason::Superseded => ReplySpeechEnd::ManualStop,
+            };
+            if let Some(stop) = active
+                .as_ref()
+                .and_then(|speech| speech.reply_stop.as_ref())
+            {
+                *stop.lock().unwrap() = Some(end);
+            }
         }
 
         // Release the session first: this cancels every outstanding token, so
@@ -1321,7 +1545,19 @@ fn record_read(
     app: &AppHandle,
 ) {
     let spoken_for = wait_for_read_to_end(token);
+    record_read_usage(kind, characters, llm_calls, spoken_for, || {
+        app.state::<crate::sync_v2::engine::SyncV2Service>()
+            .notify_local_change();
+    });
+}
 
+fn record_read_usage(
+    kind: ReadKind,
+    characters: i64,
+    llm_calls: i64,
+    spoken_for: std::time::Duration,
+    on_recorded: impl FnOnce(),
+) {
     let delta = TtsCounters {
         read_count: i64::from(kind == ReadKind::Read),
         translate_count: i64::from(kind == ReadKind::Translate),
@@ -1347,7 +1583,7 @@ fn record_read(
         }
     };
     match crate::storage::record_tts_usage(&device_id, &delta) {
-        Ok(()) => app.state::<crate::sync_v2::engine::SyncV2Service>().notify_local_change(),
+        Ok(()) => on_recorded(),
         Err(err) => log::warn!("Failed to update reading stats: {err}"),
     }
 }
@@ -1439,6 +1675,150 @@ mod tests {
     use super::super::SessionSlot;
     use super::{validate_read_settings, StopReason, TtsController};
     use crate::commands::settings::AppSettings;
+
+    struct ScriptBackend {
+        spoken: std::sync::mpsc::Sender<String>,
+        asynchronous_failure: bool,
+        synchronous_failure: bool,
+    }
+
+    impl super::TtsBackend for ScriptBackend {
+        fn name(&self) -> &'static str {
+            "fixture"
+        }
+        fn list_voices(&self) -> Result<Vec<crate::tts::TtsVoice>, super::TtsError> {
+            Ok(vec![])
+        }
+        fn start(
+            &self,
+            request: super::TtsRequest,
+            token: crate::tts::CancelToken,
+        ) -> Result<(), super::TtsError> {
+            self.spoken.send(request.text).unwrap();
+            token.finish();
+            if self.synchronous_failure {
+                return Err(super::TtsError::Backend("fixture failure".into()));
+            }
+            Ok(())
+        }
+        fn stop(&self) -> Result<(), super::TtsError> {
+            Ok(())
+        }
+        fn status(&self) -> super::TtsStatus {
+            super::TtsStatus::Idle
+        }
+        fn failure(&self) -> Option<String> {
+            self.asynchronous_failure
+                .then(|| "fixture failure".to_owned())
+        }
+    }
+
+    #[test]
+    fn cancelled_reply_preparation_cannot_start_speech_or_record_usage() {
+        use super::ReplySpeechEnd;
+        use std::{sync::mpsc, time::Duration};
+        for (reason, expected) in [
+            (StopReason::Escape, ReplySpeechEnd::ManualStop),
+            (StopReason::Hotkey, ReplySpeechEnd::ManualStop),
+            (StopReason::Menu, ReplySpeechEnd::ManualStop),
+            (StopReason::Dictation, ReplySpeechEnd::Dictation),
+        ] {
+            let controller = TtsController::default();
+            let (spoken, captured) = mpsc::channel();
+            let (ready, preparing) = mpsc::channel();
+            let (send_result, result) = mpsc::channel();
+            let done = controller
+                .start_text(
+                    AppSettings::default(),
+                    Arc::new(ScriptBackend {
+                        spoken,
+                        asynchronous_failure: false,
+                        synchronous_failure: false,
+                    }),
+                    || true,
+                    move |_, _, _| {
+                        ready.send(()).unwrap();
+                        Ok((result.recv_timeout(Duration::from_secs(5)).unwrap(), 1))
+                    },
+                    |_, _, _| panic!("a cancelled LLM stage cannot count as a read"),
+                )
+                .unwrap();
+            preparing.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(controller.is_active());
+            controller.stop(reason);
+            send_result.send("Late script.".into()).unwrap();
+            assert_eq!(done.blocking_recv().unwrap(), expected);
+            assert!(captured.try_recv().is_err());
+            assert!(!controller.is_active());
+        }
+    }
+
+    #[test]
+    fn reply_engine_outcomes_and_usage_use_the_real_controller_without_reply_history() {
+        use super::ReplySpeechEnd;
+        use std::sync::mpsc;
+        const ENV: &str = "VOICEX_REPLY_USAGE_TEST_DIR";
+        if let Some(dir) = std::env::var_os(ENV) {
+            crate::storage::init_database(&std::path::Path::new(&dir).join("fixture.db")).unwrap();
+        } else {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tts::controller::tests::reply_engine_outcomes_and_usage_use_the_real_controller_without_reply_history"])
+                .env(ENV, root.path()).output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let controller = TtsController::default();
+        let script = "word ".repeat(120);
+        for (async_error, sync_error, expected) in [
+            (false, false, ReplySpeechEnd::Finished),
+            (true, false, ReplySpeechEnd::Failed),
+            (false, true, ReplySpeechEnd::Failed),
+        ] {
+            let (spoken, captured) = mpsc::channel();
+            let staged = script.clone();
+            let settings = AppSettings {
+                tts_preprocess_enabled: true,
+                tts_read_max_chars: 10,
+                ..AppSettings::default()
+            };
+            let done = controller
+                .start_text(
+                    settings,
+                    Arc::new(ScriptBackend {
+                        spoken,
+                        asynchronous_failure: async_error,
+                        synchronous_failure: sync_error,
+                    }),
+                    || true,
+                    move |_, _, _| Ok((staged, 1)),
+                    |characters, calls, duration| {
+                        super::record_read_usage(
+                            super::ReadKind::Read,
+                            characters,
+                            calls,
+                            duration,
+                            || {},
+                        )
+                    },
+                )
+                .unwrap();
+            assert_eq!(done.blocking_recv().unwrap(), expected);
+            assert_eq!(captured.try_recv().unwrap(), script);
+        }
+        let device = crate::storage::get_or_create_device_id().unwrap();
+        let usage = crate::storage::get_local_usage_stats(&device).unwrap().tts;
+        assert_eq!(usage.read_count, 2);
+        assert_eq!(usage.characters, (2 * script.chars().count()) as i64);
+        assert_eq!(usage.llm_count, 2);
+        assert!(crate::storage::get_history(10, 0).unwrap().is_empty());
+    }
 
     #[test]
     fn cloud_backends_release_refused_reads_and_allow_reuse() {

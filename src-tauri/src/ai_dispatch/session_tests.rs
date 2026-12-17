@@ -1,7 +1,9 @@
 //! Exercise final ASR and the coordinator's commit boundary without desktop I/O.
 use super::*;
 use crate::{
-    ai_dispatch::{testing::TestIo, BotTarget, DispatchConfig, DispatchStatus, TapTrigger},
+    ai_dispatch::{
+        testing::TestIo, BotTarget, DispatchConfig, DispatchStatus, ReplyAction, TapTrigger,
+    },
     commands::settings::{AppSettings, ReplacementRule},
     state::ProcessingIntent,
 };
@@ -58,7 +60,7 @@ fn config(dispatch: TapTrigger, translation: TapTrigger) -> DispatchConfig {
             uuid: uuid::Uuid::new_v4(),
             name: uuid::Uuid::new_v4().simple().to_string(),
         }),
-        reply_notification: true,
+        reply_action: ReplyAction::Notify,
     }
 }
 
@@ -95,6 +97,47 @@ fn with_isolated_dispatch_db(test: &str) -> bool {
         String::from_utf8_lossy(&output.stderr)
     );
     false
+}
+
+#[test]
+fn undelivered_or_discarded_hook_messages_release_reply_occupancy() {
+    let (sender, receiver) = unbounded_channel();
+    let activity = ReplyActivity::default();
+    let coordinator = SessionCoordinator {
+        sender,
+        active: Arc::new(AtomicBool::new(false)),
+        reply_activity: activity.clone(),
+    };
+    let message = || SessionMessage::HookHotkeyPressed {
+        at: Instant::now(),
+        busy: activity.reserve(),
+    };
+    coordinator.send(message());
+    assert!(activity.is_busy());
+    drop(receiver);
+    assert!(
+        !activity.is_busy(),
+        "discarding the queued message releases its guard"
+    );
+    coordinator.send(message());
+    assert!(!activity.is_busy(), "a failed send drops the guard");
+}
+
+#[test]
+fn hook_occupancy_is_handed_to_the_coordinator_before_the_guard_is_released() {
+    let mut state = AppState::new();
+    // A press while finalizing is ignored by the handler; this isolates the
+    // occupancy handoff from recording, foreground capture and storage.
+    state.session_state = HotkeySessionState::Finalizing;
+    let active = AtomicBool::new(false);
+    let activity = ReplyActivity::default();
+    let msg = SessionMessage::HookHotkeyPressed {
+        at: Instant::now(),
+        busy: activity.reserve(),
+    };
+    assert!(activity.is_busy() && !active.load(Ordering::SeqCst));
+    SessionCoordinator::process(&SessionController::default(), &mut state, &active, msg);
+    assert!(active.load(Ordering::SeqCst) && !activity.is_busy());
 }
 
 #[tokio::test]
@@ -303,9 +346,9 @@ async fn dispatch_and_translation_override_each_other_and_commit_once() {
             let reading = recv(&mut io.calls).await;
             assert_eq!(
                 &reading.args,
-                &["agent", "read", "home-fixture", "--limit", "20", "--json"]
+                &["agent", "read", "home-fixture", "--limit", "100", "--json"]
             );
-            reading.respond(0, json!({"ok":true,"result":{"entries":[{"kind":"message","role":"user","text":"X"},{"kind":"message","role":"assistant","text":"A. B."}]}}));
+            reading.respond(0, json!({"ok":true,"result":{"state":"done","entries":[{"kind":"message","role":"user","text":"X"},{"kind":"message","role":"assistant","text":"A. B."}]}}));
             assert_eq!(recv(&mut io.notices).await, "A.");
         }
         assert!(io.calls.try_recv().is_err());
@@ -504,14 +547,14 @@ async fn dispatch_correction_does_not_log_request_or_reply_at_debug_level() {
 }
 
 #[tokio::test]
-async fn reply_notification_off_skips_wait_even_if_enabled_mid_recording() {
+async fn reply_action_off_skips_wait_even_if_enabled_mid_recording() {
     let mut io = TestIo::new(true);
     let mut cfg = config(TapTrigger::DoubleTap, TapTrigger::Off);
-    cfg.reply_notification = false;
+    cfg.reply_action = ReplyAction::Off;
     let (controller, mut state, mut rx) = new_session(&io, cfg, 2);
 
     // Changing the switch after upgrade must not affect the frozen session.
-    state.dispatch_config.reply_notification = true;
+    state.dispatch_config.reply_action = ReplyAction::Notify;
     controller.maybe_inject_final_state(&mut state);
     recv(&mut io.calls).await.home();
     let msg = recv(&mut rx).await;
@@ -531,23 +574,23 @@ async fn reply_notification_off_skips_wait_even_if_enabled_mid_recording() {
     tokio::task::yield_now().await;
     assert!(
         io.calls.try_recv().is_err(),
-        "must not start agent wait when reply_notification is off"
+        "must not start agent wait when reply_action is off"
     );
     assert!(
         io.notices.try_recv().is_err(),
-        "must not send reply/timeout/failed notification when reply_notification is off"
+        "must not send reply/timeout/failed notification when reply_action is off"
     );
 }
 
 #[tokio::test]
-async fn reply_notification_off_still_notifies_late_unsent_failures() {
+async fn reply_action_off_still_notifies_late_unsent_failures() {
     for (outcome, expected_fragment) in [
         (DispatchStatus::FailOther, "Not sent."),
         (DispatchStatus::Uncertain, "Not sure"),
     ] {
         let mut io = TestIo::new(false);
         let mut cfg = config(TapTrigger::DoubleTap, TapTrigger::Off);
-        cfg.reply_notification = false;
+        cfg.reply_action = ReplyAction::Off;
         let (controller, mut state, mut rx) = new_session(&io, cfg, 2);
 
         controller.maybe_inject_final_state(&mut state);

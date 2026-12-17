@@ -369,7 +369,7 @@ impl AppState {
                 ProcessingIntent::Assistant,
                 OutputTarget::AiDispatch {
                     bot: bot.clone(),
-                    reply_notification: self.dispatch_config.reply_notification,
+                    reply_action: self.dispatch_config.reply_action,
                 },
             )
         } else if count == self.translation_count() && count > 0 {
@@ -460,7 +460,7 @@ impl Default for AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai_dispatch::{BotTarget, TapTrigger};
+    use crate::ai_dispatch::{BotTarget, ReplyAction, TapTrigger};
 
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
@@ -628,7 +628,7 @@ mod tests {
                 ai_dispatch_trigger: TapTrigger::DoubleTap,
                 translation_trigger: TapTrigger::TripleTap,
                 target: Some(target()),
-                reply_notification: false,
+                reply_action: ReplyAction::Off,
             };
             let t = Instant::now();
             state.handle_hotkey_pressed_at(t);
@@ -696,7 +696,7 @@ mod tests {
             ai_dispatch_trigger: TapTrigger::DoubleTap,
             translation_trigger: TapTrigger::Off,
             target: Some(frozen.clone()),
-            reply_notification: false,
+            reply_action: ReplyAction::Off,
         };
         let t = Instant::now();
         state.handle_hotkey_pressed_at(t);
@@ -704,13 +704,13 @@ mod tests {
         state.handle_hotkey_pressed_at(t + ms(20));
         let old_timer = state.upgrade_hold_generation().unwrap();
         state.dispatch_config.target = Some(target());
-        state.dispatch_config.reply_notification = true;
+        state.dispatch_config.reply_action = ReplyAction::Notify;
         state.handle_hotkey_released_at(t + ms(320));
         assert_eq!(
             state.output_target,
             OutputTarget::AiDispatch {
                 bot: frozen,
-                reply_notification: false,
+                reply_action: ReplyAction::Off,
             }
         );
         state.reset();
@@ -729,7 +729,7 @@ mod tests {
             ai_dispatch_trigger: TapTrigger::DoubleTap,
             translation_trigger: TapTrigger::Off,
             target: None,
-            reply_notification: false,
+            reply_action: ReplyAction::Off,
         };
         let t = Instant::now();
         state.handle_hotkey_pressed_at(t);

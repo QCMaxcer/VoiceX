@@ -542,11 +542,7 @@ impl SessionController {
                 return;
             }
             controller.emit_transcript(&final_text, true);
-            if let OutputTarget::AiDispatch {
-                bot,
-                reply_notification,
-            } = output_target
-            {
+            if let OutputTarget::AiDispatch { bot, reply_action } = output_target {
                 let lookup = if final_text.trim().is_empty() {
                     None
                 } else {
@@ -554,7 +550,7 @@ impl SessionController {
                         // Only headless tests run a session without desktop services.
                         return;
                     };
-                    Some(service.lookup(bot, reply_notification).await)
+                    Some(service.lookup(bot, reply_action).await)
                 };
                 controller.send_message(SessionMessage::DispatchReady {
                     submission: Submission {
